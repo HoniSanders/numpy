@@ -30,6 +30,7 @@
 #include "npy_pycompat.h"
 #include "npy_import.h"
 #include "npy_static_data.h"
+#include "module_state.h"
 #include "convert_datatype.h"
 #include "legacy_dtype_implementation.h"
 
@@ -77,7 +78,6 @@ NPY_NO_EXPORT int NPY_NUMUSERTYPES = 0;
 #include "stringdtype/dtype.h"
 
 #include "get_attr_string.h"
-#include "public_dtype_api.h"  /* _fill_dtype_api */
 #include "textreading/readtext.h"  /* _readtext_from_file_object */
 
 #include "npy_dlpack.h"
@@ -104,6 +104,7 @@ _umath_strings_richcompare(
 
 NPY_NO_EXPORT int
 get_legacy_print_mode(void) {
+    multiarray_umath_state *state = _npy_module_state;
     /* Get the C value of the legacy printing mode.
      *
      * It is stored as a Python context variable so we access it via the C
@@ -113,7 +114,7 @@ get_legacy_print_mode(void) {
      * complex requirements in the future.
      */
     PyObject *format_options = NULL;
-    PyContextVar_Get(npy_static_pydata.format_options, NULL, &format_options);
+    PyContextVar_Get(state->static_pydata.format_options, NULL, &format_options);
     if (format_options == NULL) {
         PyErr_SetString(PyExc_SystemError,
                         "NumPy internal error: unable to get format_options "
@@ -121,7 +122,7 @@ get_legacy_print_mode(void) {
         return -1;
     }
     PyObject *legacy_print_mode = NULL;
-    if (PyDict_GetItemRef(format_options, npy_interned_str.legacy,
+    if (PyDict_GetItemRef(format_options, state->interned_str.legacy,
                           &legacy_print_mode) == -1) {
         Py_DECREF(format_options);
         return -1;
@@ -162,7 +163,7 @@ PyArray_GetPriority(PyObject *obj, double default_)
     }
 
     if (PyArray_LookupSpecial_OnInstance(
-            obj, npy_interned_str.array_priority, &ret) < 0) {
+            obj, _npy_module_state->interned_str.array_priority, &ret) < 0) {
         /* TODO[gh-14801]: propagate crashes during attribute access? */
         PyErr_Clear();
         return default_;
@@ -302,7 +303,7 @@ PyArray_AsCArray(PyObject **op, void *ptr, npy_intp *dims, int nd,
         break;
     case 2:
         n = PyArray_DIMS(ap)[0];
-        ptr2 = (char **)PyArray_malloc(n * sizeof(char *));
+        ptr2 = (char **)PyMem_RawMalloc(n * sizeof(char *));
         if (!ptr2) {
             Py_DECREF(ap);
             PyErr_NoMemory();
@@ -316,7 +317,7 @@ PyArray_AsCArray(PyObject **op, void *ptr, npy_intp *dims, int nd,
     case 3:
         n = PyArray_DIMS(ap)[0];
         m = PyArray_DIMS(ap)[1];
-        ptr3 = (char ***)PyArray_malloc(n*(m+1) * sizeof(char *));
+        ptr3 = (char ***)PyMem_RawMalloc(n*(m+1) * sizeof(char *));
         if (!ptr3) {
             Py_DECREF(ap);
             PyErr_NoMemory();
@@ -350,7 +351,7 @@ PyArray_Free(PyObject *op, void *ptr)
         return -1;
     }
     if (PyArray_NDIM(ap) >= 2) {
-        PyArray_free(ptr);
+        PyMem_RawFree(ptr);
     }
     Py_DECREF(ap);
     return 0;
@@ -530,10 +531,13 @@ PyArray_ConcatenateArrays(int narrays, PyArrayObject **arrays, int axis,
 
 /*
  * Concatenates a list of ndarrays, flattening each in the specified order.
+ * `op` is the sequence `arrays` were converted from; any Python scalar in it
+ * is converted again with the result descriptor.
  */
 NPY_NO_EXPORT PyArrayObject *
 PyArray_ConcatenateFlattenedArrays(int narrays, PyArrayObject **arrays,
-                                   NPY_ORDER order, PyArrayObject *ret,
+                                   NPY_ORDER order, PyObject *op,
+                                   PyArrayObject *ret,
                                    PyArray_Descr *dtype, NPY_CASTING casting)
 {
     int iarrays;
@@ -589,14 +593,18 @@ PyArray_ConcatenateFlattenedArrays(int narrays, PyArrayObject **arrays,
 
         stride = descr->elsize;
 
-        /* Allocate the array for the result. This steals the 'dtype' reference. */
+        /*
+         * Allocate the array for the result. This steals the `descr`
+         * reference and may replace the descriptor via `finalize_descr`,
+         * so `descr` must not be used from here on.
+         */
         ret = (PyArrayObject *)PyArray_NewFromDescr_int(
                 subtype, descr,  1, &shape, &stride, NULL, 0, NULL,
                 NULL, _NPY_ARRAY_ALLOW_EMPTY_STRING);
+        descr = NULL;
         if (ret == NULL) {
             return NULL;
         }
-        assert(PyArray_DESCR(ret) == descr);
     }
 
     /*
@@ -611,6 +619,13 @@ PyArray_ConcatenateFlattenedArrays(int narrays, PyArrayObject **arrays,
     }
 
     for (iarrays = 0; iarrays < narrays; ++iarrays) {
+        if (npy_update_operand_if_pyscalar(&arrays[iarrays], op, iarrays,
+                                           PyArray_DESCR(ret), casting) < 0) {
+            Py_DECREF(sliding_view);
+            Py_DECREF(ret);
+            return NULL;
+        }
+
         /* Adjust the window dimensions for this array */
         sliding_view->dimensions[0] = PyArray_SIZE(arrays[iarrays]);
 
@@ -683,7 +698,7 @@ PyArray_ConcatenateInto(PyObject *op,
         return NULL;
     }
     narrays = (int)narrays_true;
-    arrays = PyArray_malloc(narrays * sizeof(arrays[0]));
+    arrays = PyMem_RawMalloc(narrays * sizeof(arrays[0]));
     if (arrays == NULL) {
         PyErr_NoMemory();
         return NULL;
@@ -701,12 +716,13 @@ PyArray_ConcatenateInto(PyObject *op,
             goto fail;
         }
         npy_mark_tmp_array_if_pyscalar(item, arrays[iarrays], NULL);
+        npy_mark_tmp_array_if_pystr(item, arrays[iarrays]);
         Py_DECREF(item);
     }
 
     if (axis == NPY_RAVEL_AXIS) {
         ret = PyArray_ConcatenateFlattenedArrays(
-                narrays, arrays, NPY_CORDER, ret, dtype,
+                narrays, arrays, NPY_CORDER, op, ret, dtype,
                 casting);
     }
     else {
@@ -717,7 +733,7 @@ PyArray_ConcatenateInto(PyObject *op,
     for (iarrays = 0; iarrays < narrays; ++iarrays) {
         Py_DECREF(arrays[iarrays]);
     }
-    PyArray_free(arrays);
+    PyMem_RawFree(arrays);
 
     return (PyObject *)ret;
 
@@ -726,7 +742,7 @@ fail:
     for (iarrays = 0; iarrays < narrays; ++iarrays) {
         Py_DECREF(arrays[iarrays]);
     }
-    PyArray_free(arrays);
+    PyMem_RawFree(arrays);
 
     return NULL;
 }
@@ -905,7 +921,6 @@ PyArray_InnerProduct(PyObject *op1, PyObject *op2)
     ap1 = (PyArrayObject *)PyArray_FromAny(op1, typec, 0, 0,
                                            NPY_ARRAY_ALIGNED, NULL);
     if (ap1 == NULL) {
-        Py_DECREF(typec);
         goto fail;
     }
 
@@ -934,7 +949,7 @@ PyArray_InnerProduct(PyObject *op1, PyObject *op2)
         Py_INCREF(ap2);
     }
 
-    ret = PyArray_MatrixProduct2((PyObject *)ap1, ap2t, NULL);
+    ret = PyArray_MatrixProduct_int((PyObject *)ap1, ap2t, NULL, NULL);
     if (ret == NULL) {
         goto fail;
     }
@@ -955,6 +970,26 @@ fail:
     return NULL;
 }
 
+static PyObject *
+call_dot_gufunc(PyObject *gufunc, PyArrayObject *a, PyArrayObject *b,
+                PyArray_Descr *dtype, PyObject *out, const char *noloop_msg)
+{
+    /* Keep allocation consistent with dot's C-contiguous out rule. */
+    PyObject *args[] = {
+        (PyObject *)a, (PyObject *)b, (PyObject *)NPY_DTYPE(dtype),
+        _npy_module_state->interned_str.C, out == NULL ? Py_None : out};
+    PyObject *kwnames = _npy_module_state->static_pydata.kwnames_dtype_order_out;
+    PyObject *res = PyObject_Vectorcall(gufunc, args, 2, kwnames);
+    if (res == NULL && PyErr_ExceptionMatches(
+            _npy_module_state->static_pydata._UFuncNoLoopError)) {
+        PyObject *exc, *val, *tb;
+        PyErr_Fetch(&exc, &val, &tb);
+        PyErr_SetString(PyExc_ValueError, noloop_msg);
+        npy_PyErr_ChainExceptions(exc, val, tb);
+    }
+    return res;
+}
+
 /*NUMPY_API
  * Numeric.matrixproduct(a,v)
  * just like inner product but does the swapaxes stuff on the fly
@@ -962,15 +997,14 @@ fail:
 NPY_NO_EXPORT PyObject *
 PyArray_MatrixProduct(PyObject *op1, PyObject *op2)
 {
-    return PyArray_MatrixProduct2(op1, op2, NULL);
+    return PyArray_MatrixProduct_int(op1, op2, NULL, "PyArray_MatrixProduct");
 }
 
-/*NUMPY_API
- * Numeric.matrixproduct2(a,v,out)
- * just like inner product but does the swapaxes stuff on the fly
- */
+/* Internal matrix product; warns as `funcname` when a.ndim >= 2 and b.ndim > 2.
+ * Pass funcname=NULL to skip the warning (used by np.inner). */
 NPY_NO_EXPORT PyObject *
-PyArray_MatrixProduct2(PyObject *op1, PyObject *op2, PyArrayObject* out)
+PyArray_MatrixProduct_int(PyObject *op1, PyObject *op2, PyArrayObject* out,
+                          const char *funcname)
 {
     PyArrayObject *ap1, *ap2, *out_buf = NULL, *result = NULL;
     PyArrayIterObject *it1, *it2;
@@ -1009,6 +1043,7 @@ PyArray_MatrixProduct2(PyObject *op1, PyObject *op2, PyArrayObject* out)
                                         NPY_ARRAY_ALIGNED, NULL);
     if (ap2 == NULL) {
         Py_DECREF(ap1);
+        Py_DECREF(typec);
         return NULL;
     }
 
@@ -1016,17 +1051,21 @@ PyArray_MatrixProduct2(PyObject *op1, PyObject *op2, PyArrayObject* out)
     if (PyArray_NDIM(ap1) <= 2 && PyArray_NDIM(ap2) <= 2 &&
             (NPY_DOUBLE == typec->type_num || NPY_CDOUBLE == typec->type_num ||
              NPY_FLOAT == typec->type_num || NPY_CFLOAT == typec->type_num)) {
-        return cblas_matrixproduct(typec, ap1, ap2, out);
+        PyObject *res = cblas_matrixproduct(typec, ap1, ap2, out);
+        Py_DECREF(typec);
+        return res;
     }
 #endif
 
     if (PyArray_NDIM(ap1) == 0 || PyArray_NDIM(ap2) == 0) {
         PyObject *mul_res = PyObject_CallFunctionObjArgs(
-                n_ops.multiply, ap1, ap2, out, NULL);
+                _npy_module_state->n_ops.multiply, ap1, ap2, out, NULL);
         Py_DECREF(ap1);
         Py_DECREF(ap2);
+        Py_DECREF(typec);
         return mul_res;
     }
+
     l = PyArray_DIMS(ap1)[PyArray_NDIM(ap1) - 1];
     if (PyArray_NDIM(ap2) > 1) {
         matchDim = PyArray_NDIM(ap2) - 2;
@@ -1043,6 +1082,31 @@ PyArray_MatrixProduct2(PyObject *op1, PyObject *op2, PyArrayObject* out)
         PyErr_SetString(PyExc_ValueError, "dot: too many dimensions in result");
         goto fail;
     }
+
+    int use_gufunc = PyDataType_GetArrFuncs(typec)->dotfunc == NULL;
+
+    if (use_gufunc && PyArray_NDIM(ap1) >= 2 && PyArray_NDIM(ap2) > 2) {
+        /* np.inner passes funcname == NULL and an already transposed b */
+        // This error may also be raised even the dtypes do not make sense
+        PyErr_Format(PyExc_ValueError,
+                "%s with a.ndim >= 2 and b.ndim > 2 is not supported for "
+                "this dtype; use numpy.tensordot(a, b, axes=%s) instead.",
+                funcname != NULL ? "dot" : "inner",
+                funcname != NULL ? "[-1, -2]" : "[-1, -1]");
+        goto fail;
+    }
+
+    /* Deprecated NumPy 2.6: warn when a.ndim >= 2 and b.ndim > 2 */
+    if (funcname != NULL && PyArray_NDIM(ap1) >= 2 && PyArray_NDIM(ap2) > 2) {
+        if (PyErr_WarnFormat(PyExc_DeprecationWarning, 1,
+                "%s received arrays with a.ndim >= 2 and b.ndim > 2. "
+                "This places the leading dimensions of b in the middle of "
+                "the result, which is deprecated and will eventually raise "
+                "an error. Use numpy.tensordot(a, b, axes=[-1, -2]) instead. "
+                "(Deprecated NumPy 2.6)", funcname) < 0) {
+            goto fail;
+        }
+    }
     j = 0;
     for (i = 0; i < PyArray_NDIM(ap1) - 1; i++) {
         dimensions[j++] = PyArray_DIMS(ap1)[i];
@@ -1052,6 +1116,23 @@ PyArray_MatrixProduct2(PyObject *op1, PyObject *op2, PyArrayObject* out)
     }
     if (PyArray_NDIM(ap2) > 1) {
         dimensions[j++] = PyArray_DIMS(ap2)[PyArray_NDIM(ap2)-1];
+    }
+
+    /* Must stay after the 0-D path, which casts before multiply. */
+    if (use_gufunc) {
+        /* Keep dot's stricter out validation for now. */
+        if (out != NULL && check_out_for_sum(out, nd, dimensions, typec) < 0) {
+            goto fail;
+        }
+        /* out=... lets the gufunc allocate but keeps 0-D C-API results arrays. */
+        PyObject *res = call_dot_gufunc(
+                _npy_module_state->n_ops.matmul, ap1, ap2, typec,
+                out == NULL ? Py_Ellipsis : (PyObject *)out,
+                "dot not available for this type");
+        Py_DECREF(ap1);
+        Py_DECREF(ap2);
+        Py_DECREF(typec);
+        return res;
     }
 
     is1 = PyArray_STRIDES(ap1)[PyArray_NDIM(ap1)-1];
@@ -1133,19 +1214,41 @@ fail:
 }
 
 
+/*NUMPY_API
+ * Numeric.matrixproduct2(a,v,out)
+ * just like inner product but does the swapaxes stuff on the fly
+ */
+NPY_NO_EXPORT PyObject *
+PyArray_MatrixProduct2(PyObject *op1, PyObject *op2, PyArrayObject* out)
+{
+    return PyArray_MatrixProduct_int(op1, op2, out, "PyArray_MatrixProduct2");
+}
+
+
 /*
- * Implementation which is common between PyArray_Correlate
- * and PyArray_Correlate2.
+ * Implementation which is common between PyArray_Correlate,
+ * PyArray_Correlate2 and array_correlatelags.
  *
- * inverted is set to 1 if computed correlate(ap2, ap1), 0 otherwise
+ * If len(ap1) < len(ap2) the inputs are swapped and *inverted is set to 1,
+ * otherwise it is set to 0.  After that swap (so that n1 >= n2), computes
+ *
+ *     out[lag - min_lag] = sum_n ap1[n + lag] * ap2[n]
+ *
+ * for every lag in [min_lag, max_lag).  Lags at which the inputs do not
+ * overlap produce zero.  min_lag/max_lag are interpreted after the swap,
+ * so callers should derive them from the sorted lengths (as
+ * _lags_from_mode is called) or use a window symmetric about 0.  To get
+ * correlate(ap1, ap2) rather than correlate(ap2, ap1), reverse the result
+ * when *inverted is set (PyArray_Correlate intentionally does not).
  */
 static PyArrayObject*
 _pyarray_correlate(PyArrayObject *ap1, PyArrayObject *ap2, PyArray_Descr *typec,
-                   int mode, int *inverted)
+                   npy_intp min_lag, npy_intp max_lag, int *inverted)
 {
     PyArrayObject *ret;
     npy_intp length;
-    npy_intp i, n1, n2, n, n_left, n_right;
+    npy_intp i, n1, n2, n;
+    npy_intp lag, maxleft, maxright, phase2_end;
     npy_intp is1, is2, os;
     char *ip1, *ip2, *op;
     PyArray_DotFunc *dot;
@@ -1175,32 +1278,34 @@ _pyarray_correlate(PyArrayObject *ap1, PyArrayObject *ap2, PyArray_Descr *typec,
         *inverted = 0;
     }
 
-    length = n1;
-    n = n2;
-    switch(mode) {
-    case 0:
-        length = length - n + 1;
-        n_left = n_right = 0;
-        break;
-    case 1:
-        n_left = (npy_intp)(n/2);
-        n_right = n - n_left - 1;
-        break;
-    case 2:
-        n_right = n - 1;
-        n_left = n - 1;
-        length = length + n - 1;
-        break;
-    default:
-        PyErr_SetString(PyExc_ValueError, "mode must be 0, 1, or 2");
-        return NULL;
-    }
+    length = (max_lag > min_lag) ? max_lag - min_lag : 0;
 
     /*
      * Need to choose an output array that can hold a sum
      * -- use priority to determine which subtype.
+     *
+     * Lags outside the overlap region are never written below, so when the
+     * window reaches past it the output must start out as zero.  Allocate it
+     * zeroed like np.zeros (calloc, or a Python 0 for object dtype) rather
+     * than filling it afterwards: a large lags window is mostly padding, and
+     * writing every page of it can exhaust memory where calloc would not.
      */
-    ret = new_array_for_sum(ap1, ap2, NULL, 1, &length, typec, NULL);
+    if (min_lag < -n2 + 1 || max_lag > n1) {
+        /* Same subtype choice as new_array_for_sum. */
+        PyArrayObject *proto = ap1;
+        if (Py_TYPE(ap2) != Py_TYPE(ap1) &&
+                PyArray_GetPriority((PyObject *)ap2, 0.0) >
+                PyArray_GetPriority((PyObject *)ap1, 0.0)) {
+            proto = ap2;
+        }
+        Py_INCREF(typec);
+        ret = (PyArrayObject *)PyArray_NewFromDescr_int(
+                Py_TYPE(proto), typec, 1, &length, NULL, NULL, 0,
+                (PyObject *)proto, NULL, _NPY_ARRAY_ZEROED);
+    }
+    else {
+        ret = new_array_for_sum(ap1, ap2, NULL, 1, &length, typec, NULL);
+    }
     if (ret == NULL) {
         return NULL;
     }
@@ -1212,41 +1317,61 @@ _pyarray_correlate(PyArrayObject *ap1, PyArrayObject *ap2, PyArray_Descr *typec,
     }
 
     int needs_pyapi = PyDataType_FLAGCHK(PyArray_DESCR(ret), NPY_NEEDS_PYAPI);
+
     NPY_BEGIN_THREADS_DESCR(PyArray_DESCR(ret));
+    ip1 = PyArray_DATA(ap1);
     is1 = PyArray_STRIDES(ap1)[0];
+    ip2 = PyArray_DATA(ap2);
     is2 = PyArray_STRIDES(ap2)[0];
     op = PyArray_DATA(ret);
     os = PyArray_ITEMSIZE(ret);
-    ip1 = PyArray_DATA(ap1);
-    ip2 = PyArray_BYTES(ap2) + n_left*is2;
-    n = n - n_left;
-    for (i = 0; i < n_left; i++) {
-        dot(ip1, is1, ip2, is2, op, n, ret);
+
+    /* Skip lags before any overlap (their outputs stay zero).  If the whole
+     * window is before the overlap, lag ends up >= max_lag and none of the
+     * loops below run, so op is never dereferenced. */
+    lag = min_lag;
+    if (lag < -n2 + 1) {
+        op += os * (-n2 + 1 - lag);
+        lag = -n2 + 1;
+    }
+
+    /* Phase 1: ap2 hangs off the left of ap1, lag in [-(n2-1), 0).
+     * Overlap length is n2 + lag. */
+    maxleft = (0 < max_lag ? 0 : max_lag);
+    for (; lag < maxleft; lag++) {
+        n = n2 + lag;
+        dot(ip1, is1, ip2 - lag*is2, is2, op, n, ret);
         if (needs_pyapi && PyErr_Occurred()) {
             goto done;
         }
-        n++;
-        ip2 -= is2;
         op += os;
     }
-    if (small_correlate(ip1, is1, n1 - n2 + 1, PyArray_TYPE(ap1),
-                        ip2, is2, n, PyArray_TYPE(ap2),
-                        op, os)) {
-        ip1 += is1 * (n1 - n2 + 1);
-        op += os * (n1 - n2 + 1);
-    }
-    else {
-        for (i = 0; i < (n1 - n2 + 1) && (!needs_pyapi || !PyErr_Occurred());
-             i++) {
-            dot(ip1, is1, ip2, is2, op, n, ret);
-            ip1 += is1;
-            op += os;
+
+    /* Phase 2: ap2 entirely overlaps ap1, lag in [0, n1-n2]. */
+    phase2_end = max_lag < (n1 - n2 + 1) ? max_lag : (n1 - n2 + 1);
+    if (lag < phase2_end) {
+        if (small_correlate(ip1 + lag*is1, is1,
+                            phase2_end - lag, PyArray_TYPE(ap1),
+                            ip2, is2, n2, PyArray_TYPE(ap2),
+                            op, os)) {
+            op += os * (phase2_end - lag);
+            lag = phase2_end;
+        }
+        else {
+            for (; lag < phase2_end && (!needs_pyapi || !PyErr_Occurred());
+                    lag++) {
+                dot(ip1 + lag*is1, is1, ip2, is2, op, n2, ret);
+                op += os;
+            }
         }
     }
-    for (i = 0; i < n_right && (!needs_pyapi || !PyErr_Occurred()); i++) {
-        n--;
-        dot(ip1, is1, ip2, is2, op, n, ret);
-        ip1 += is1;
+
+    /* Phase 3: ap2 hangs off the right of ap1, lag in [n1-n2+1, n1).
+     * Overlap length is n1 - lag. */
+    maxright = (max_lag < n1) ? max_lag : n1;
+    for (; lag < maxright && (!needs_pyapi || !PyErr_Occurred()); lag++) {
+        n = n1 - lag;
+        dot(ip1 + lag*is1, is1, ip2, is2, op, n, ret);
         op += os;
     }
 
@@ -1291,7 +1416,7 @@ _pyarray_revert(PyArrayObject *ret)
         copyswapn(op, os, NULL, 0, length, 1, NULL);
     }
     else {
-        char *tmp = PyArray_malloc(PyArray_ITEMSIZE(ret));
+        char *tmp = PyMem_RawMalloc(PyArray_ITEMSIZE(ret));
         if (tmp == NULL) {
             PyErr_NoMemory();
             return -1;
@@ -1304,23 +1429,60 @@ _pyarray_revert(PyArrayObject *ret)
             sw1 += os;
             sw2 -= os;
         }
-        PyArray_free(tmp);
+        PyMem_RawFree(tmp);
     }
 
     return 0;
+}
+
+/*
+ * Convert a named mode ('valid' = 0, 'same' = 1, 'full' = 2) into the
+ * half-open lag range [*min_lag, *max_lag) used by _pyarray_correlate.
+ * n1 and n2 are the input lengths in the order _pyarray_correlate uses,
+ * i.e. n1 >= n2.  Returns 0 on success, -1 with an exception set otherwise.
+ */
+static int
+_lags_from_mode(int mode, npy_intp n1, npy_intp n2,
+                npy_intp *min_lag, npy_intp *max_lag)
+{
+    switch(mode) {
+    case 0:
+        /* mode = 'valid' */
+        *min_lag = 0;
+        *max_lag = n1 - n2 + 1;
+        return 0;
+    case 1:
+        /* mode = 'same' */
+        *min_lag = -(n2 / 2);
+        *max_lag = n1 - n2 / 2;
+        return 0;
+    case 2:
+        /* mode = 'full' */
+        *min_lag = -n2 + 1;
+        *max_lag = n1;
+        return 0;
+    default:
+        PyErr_SetString(PyExc_ValueError, "mode must be 0, 1, or 2");
+        return -1;
+    }
 }
 
 /*NUMPY_API
  * correlate(a1,a2,mode)
  *
  * This function computes the usual correlation (correlate(a1, a2) !=
- * correlate(a2, a1), and conjugate the second argument for complex inputs
+ * correlate(a2, a1)), and conjugates the second argument for complex inputs.
+ *
+ * For an explicit lag window instead of a named mode, see
+ * multiarray.correlatelags (array_correlatelags).  For the variant without
+ * conjugation, used by np.convolve, see PyArray_Correlate.
  */
 NPY_NO_EXPORT PyObject *
 PyArray_Correlate2(PyObject *op1, PyObject *op2, int mode)
 {
     PyArrayObject *ap1, *ap2, *ret = NULL;
     PyArray_Descr *typec = NULL;
+    npy_intp n1, n2, min_lag, max_lag;
     int inverted;
     int st;
 
@@ -1362,7 +1524,13 @@ PyArray_Correlate2(PyObject *op1, PyObject *op2, int mode)
         ap2 = cap2;
     }
 
-    ret = _pyarray_correlate(ap1, ap2, typec, mode, &inverted);
+    n1 = PyArray_DIM(ap1, 0);
+    n2 = PyArray_DIM(ap2, 0);
+    if (_lags_from_mode(mode, n1 > n2 ? n1 : n2, n1 > n2 ? n2 : n1,
+                        &min_lag, &max_lag) < 0) {
+        goto clean_ap2;
+    }
+    ret = _pyarray_correlate(ap1, ap2, typec, min_lag, max_lag, &inverted);
     if (ret == NULL) {
         goto clean_ap2;
     }
@@ -1389,13 +1557,28 @@ clean_ap2:
     Py_DECREF(ap2);
 clean_ap1:
     Py_DECREF(ap1);
-
     Py_DECREF(typec);
     return NULL;
 }
 
+
 /*NUMPY_API
  * Numeric.correlate(a1,a2,mode)
+ *
+ * Legacy correlation function, kept for C-API backward compatibility.
+ * Prefer PyArray_Correlate2.  It differs from a true correlation in two
+ * ways:
+ *
+ *   - It does NOT conjugate the second array for complex inputs.
+ *   - When len(a1) < len(a2) it swaps the inputs without reversing the
+ *     result, so for unequal lengths correlate(a1, a2) == correlate(a2, a1).
+ *     For equal lengths nothing is swapped, so it behaves like
+ *     PyArray_Correlate2 apart from conjugation.  The argument-order
+ *     behavior therefore depends on whether the lengths happen to differ.
+ *
+ * np.convolve(a, v) uses this as correlate(a, v[::-1]): no conjugation is
+ * right for convolution, and np.convolve puts the longer array first, so
+ * the missing reversal never affects it.
  */
 NPY_NO_EXPORT PyObject *
 PyArray_Correlate(PyObject *op1, PyObject *op2, int mode)
@@ -1403,6 +1586,7 @@ PyArray_Correlate(PyObject *op1, PyObject *op2, int mode)
     PyArrayObject *ap1, *ap2, *ret = NULL;
     int unused;
     PyArray_Descr *typec = NULL;
+    npy_intp n1, n2, min_lag, max_lag;
 
     if (PyArray_DTypeFromObject(op1, NPY_MAXDIMS, &typec) < 0) {
         return NULL;
@@ -1432,7 +1616,17 @@ PyArray_Correlate(PyObject *op1, PyObject *op2, int mode)
         goto fail;
     }
 
-    ret = _pyarray_correlate(ap1, ap2, typec, mode, &unused);
+    /*
+     * Legacy behavior: if the inputs get swapped (len(a1) < len(a2)) the
+     * result is NOT reversed.  See the comment above this function.
+     */
+    n1 = PyArray_DIM(ap1, 0);
+    n2 = PyArray_DIM(ap2, 0);
+    if (_lags_from_mode(mode, n1 > n2 ? n1 : n2, n1 > n2 ? n2 : n1,
+                        &min_lag, &max_lag) < 0) {
+        goto fail;
+    }
+    ret = _pyarray_correlate(ap1, ap2, typec, min_lag, max_lag, &unused);
     if (ret == NULL) {
         goto fail;
     }
@@ -1975,21 +2169,23 @@ array_copyto(PyObject *NPY_UNUSED(ignored),
     if (src == NULL) {
         goto fail;
     }
+    /* borrowed, `src` keeps it alive */
     PyArray_DTypeMeta *DType = NPY_DTYPE(PyArray_DESCR(src));
-    Py_INCREF(DType);
-    if (npy_mark_tmp_array_if_pyscalar(src_obj, src, &DType)) {
-        /* The user passed a Python scalar */
+    int is_pyscalar = npy_mark_tmp_array_if_pyscalar(src_obj, src, &DType);
+    if (is_pyscalar || npy_mark_tmp_array_if_pystr(src_obj, src)) {
         PyArray_Descr *descr;
         PyArray_DTypeMeta *dst_DType = NPY_DTYPE(PyArray_DESCR(dst));
         bool is_npy_nan = PyFloat_Check(src_obj) && npy_isnan(PyFloat_AsDouble(src_obj));
-        if (!is_npy_nan && dst_DType->type_num == NPY_TIMEDELTA) {
-            descr = PyArray_DESCR(dst); 
+        if (is_pyscalar && !is_npy_nan &&
+                (dst_DType->type_num == NPY_TIMEDELTA ||
+                 dst_DType->type_num == NPY_DATETIME)) {
+            descr = PyArray_DESCR(dst);
             Py_INCREF(descr);
-        } else {
+        }
+        else {
             descr = npy_find_descr_for_scalar(src_obj, PyArray_DESCR(src), DType,
                                               dst_DType);
         }
-        Py_DECREF(DType);
         if (descr == NULL) {
             goto fail;
         }
@@ -1998,9 +2194,6 @@ array_copyto(PyObject *NPY_UNUSED(ignored),
         if (res < 0) {
             goto fail;
         }
-    }
-    else {
-        Py_DECREF(DType);
     }
 
     if (wheremask_in != NULL) {
@@ -2188,7 +2381,7 @@ array_scalar(PyObject *NPY_UNUSED(ignored), PyObject *args, PyObject *kwds)
             if (typecode->elsize == 0) {
                 typecode->elsize = 1;
             }
-            dptr = PyArray_malloc(typecode->elsize);
+            dptr = PyMem_RawMalloc(typecode->elsize);
             if (dptr == NULL) {
                 return PyErr_NoMemory();
             }
@@ -2228,7 +2421,7 @@ array_scalar(PyObject *NPY_UNUSED(ignored), PyObject *args, PyObject *kwds)
 
     /* free dptr which contains zeros */
     if (alloc) {
-        PyArray_free(dptr);
+        PyMem_RawFree(dptr);
     }
     Py_XDECREF(tmpobj);
     return ret;
@@ -2348,7 +2541,7 @@ array_fromstring(PyObject *NPY_UNUSED(ignored), PyObject *args, PyObject *keywds
     /* binary mode, condition copied from PyArray_FromString */
     if (sep == NULL || strlen(sep) == 0) {
         PyErr_SetString(PyExc_ValueError,
-            "The binary mode of fromstring is removed, use frombuffer instead");
+            "fromstring() requires a non-empty 'sep' argument.");
         Py_XDECREF(descr);
         return NULL;
     }
@@ -2582,7 +2775,8 @@ array_matrixproduct(PyObject *NPY_UNUSED(dummy),
             return NULL;
         }
     }
-    ret = (PyArrayObject *)PyArray_MatrixProduct2(a, v, (PyArrayObject *)o);
+    ret = (PyArrayObject *)PyArray_MatrixProduct_int(
+            a, v, (PyArrayObject *)o, "numpy.dot");
     return PyArray_Return(ret);
 }
 
@@ -2627,13 +2821,11 @@ array_vdot(PyObject *NPY_UNUSED(dummy), PyObject *const *args, Py_ssize_t len_ar
     Py_INCREF(type);
     ap1 = (PyArrayObject *)PyArray_FromAny(op1, type, 0, 0, 0, NULL);
     if (ap1 == NULL) {
-        Py_DECREF(type);
         goto fail;
     }
 
     op1 = PyArray_Newshape(ap1, &newdims, NPY_CORDER);
     if (op1 == NULL) {
-        Py_DECREF(type);
         goto fail;
     }
     Py_DECREF(ap1);
@@ -2655,6 +2847,17 @@ array_vdot(PyObject *NPY_UNUSED(dummy), PyObject *const *args, Py_ssize_t len_ar
         PyErr_SetString(PyExc_ValueError,
                 "vectors have different lengths");
         goto fail;
+    }
+
+    if (PyDataType_GetArrFuncs(type)->dotfunc == NULL) {
+        /* vecdot conjugates the first operand, like vdot. */
+        PyObject *res = call_dot_gufunc(
+                _npy_module_state->n_ops.vecdot, ap1, ap2, type, NULL,
+                "function not available for this data type");
+        Py_DECREF(ap1);
+        Py_DECREF(ap2);
+        Py_DECREF(type);
+        return res;
     }
 
     /* array scalar output */
@@ -3063,6 +3266,117 @@ array_correlate2(PyObject *NPY_UNUSED(dummy),
     return PyArray_Correlate2(a0, shape, mode);
 }
 
+/*
+ * Implementation of multiarray.correlatelags(a, v, lags, conjugate=True)
+ *
+ * Computes the sliding inner product of a with v at every lag in the
+ * symmetric window [-lags, lags] (2*lags + 1 outputs), aligned with the
+ * caller's argument order.  Lags where the inputs do not overlap are zero.
+ *
+ * conjugate != 0 -- correlation semantics (default):
+ *                   out[k] = sum_n a[n+k] * conj(v[n])
+ * conjugate == 0 -- no conjugation (convolution semantics); the caller is
+ *                   responsible for reversing v before calling.
+ *
+ * For a named mode ('valid', 'same' or 'full') instead of a lag window, see
+ * PyArray_Correlate2 (conjugating) and PyArray_Correlate (not), which use
+ * _lags_from_mode to turn the mode into a lag range.
+ */
+static PyObject*
+array_correlatelags(PyObject *NPY_UNUSED(dummy),
+        PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames)
+{
+    PyObject *op1, *op2;
+    npy_intp lags = 0;
+    npy_bool conjugate = 1;
+    int inverted;
+    PyArrayObject *ap1, *ap2, *ret = NULL;
+    PyArray_Descr *typec = NULL;
+    NPY_PREPARE_ARGPARSER;
+
+    if (npy_parse_arguments("correlatelags", args, len_args, kwnames,
+            {"a", NULL, &op1},
+            {"v", NULL, &op2},
+            {"lags", &PyArray_IntpFromPyIntConverter, &lags},
+            {"|conjugate", &PyArray_BoolConverter, &conjugate}) < 0) {
+        return NULL;
+    }
+    if (lags < 0) {
+        PyErr_SetString(PyExc_ValueError, "lags must be non-negative");
+        return NULL;
+    }
+    if (lags > (NPY_MAX_INTP - 1) / 2) {
+        PyErr_SetString(PyExc_ValueError, "lags is too large");
+        return NULL;
+    }
+    if (PyArray_DTypeFromObject(op1, NPY_MAXDIMS, &typec) < 0) {
+        return NULL;
+    }
+    if (PyArray_DTypeFromObject(op2, NPY_MAXDIMS, &typec) < 0) {
+        Py_XDECREF(typec);
+        return NULL;
+    }
+    if (typec == NULL) {
+        typec = PyArray_DescrFromType(NPY_DEFAULT_TYPE);
+    }
+    Py_SETREF(typec, NPY_DT_CALL_ensure_canonical(typec));
+    if (typec == NULL) {
+        return NULL;
+    }
+
+    /*
+     * The inputs are only read, so don't require them to be writeable:
+     * with a small lag window only a small part of a large read-only input
+     * (e.g. a memmap) is used, and copying all of it would defeat ``lags``.
+     */
+    Py_INCREF(typec);
+    ap1 = (PyArrayObject *)PyArray_FromAny(op1, typec, 1, 1,
+                                           NPY_ARRAY_CARRAY_RO, NULL);
+    if (ap1 == NULL) {
+        Py_DECREF(typec);
+        return NULL;
+    }
+
+    Py_INCREF(typec);
+    ap2 = (PyArrayObject *)PyArray_FromAny(op2, typec, 1, 1,
+                                           NPY_ARRAY_CARRAY_RO, NULL);
+    if (ap2 == NULL) {
+        goto clean_ap1;
+    }
+
+    if (conjugate && PyArray_ISCOMPLEX(ap2)) {
+        PyArrayObject *cap2 = (PyArrayObject *)PyArray_Conjugate(ap2, NULL);
+        if (cap2 == NULL) {
+            goto clean_ap2;
+        }
+        Py_DECREF(ap2);
+        ap2 = cap2;
+    }
+
+    /* The window is symmetric, so it is the same range whether or not
+     * _pyarray_correlate swaps the inputs; only the output order flips. */
+    ret = _pyarray_correlate(ap1, ap2, typec, -lags, lags + 1, &inverted);
+    if (ret == NULL) {
+        goto clean_ap2;
+    }
+    if (inverted && _pyarray_revert(ret) != 0) {
+        Py_DECREF(ret);
+        goto clean_ap2;
+    }
+
+    Py_DECREF(ap1);
+    Py_DECREF(ap2);
+    Py_DECREF(typec);
+    return (PyObject *)ret;
+
+clean_ap2:
+    Py_DECREF(ap2);
+clean_ap1:
+    Py_DECREF(ap1);
+    Py_DECREF(typec);
+    return NULL;
+}
+
 static PyObject *
 array_arange(PyObject *NPY_UNUSED(ignored),
         PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames)
@@ -3256,6 +3570,7 @@ PyArray_Where(PyObject *condition, PyObject *x, PyObject *y)
 
     NPY_cast_info x_cast_info = {.func = NULL};
     NPY_cast_info y_cast_info = {.func = NULL};
+    NPY_BEGIN_THREADS_DEF;
 
     ax = (PyArrayObject*)PyArray_FROM_O(x);
     if (ax == NULL) {
@@ -3267,6 +3582,8 @@ PyArray_Where(PyObject *condition, PyObject *x, PyObject *y)
     }
     npy_mark_tmp_array_if_pyscalar(x, ax, NULL);
     npy_mark_tmp_array_if_pyscalar(y, ay, NULL);
+    npy_mark_tmp_array_if_pystr(x, ax);
+    npy_mark_tmp_array_if_pystr(y, ay);
 
     npy_uint32 flags = NPY_ITER_EXTERNAL_LOOP | NPY_ITER_BUFFERED |
                         NPY_ITER_REFS_OK | NPY_ITER_ZEROSIZE_OK;
@@ -3285,14 +3602,14 @@ PyArray_Where(PyObject *condition, PyObject *x, PyObject *y)
         goto fail;
     }
 
-    if (PyArray_FLAGS(ax) & NPY_ARRAY_WAS_PYTHON_LITERAL) {
+    if (PyArray_FLAGS(ax) & (NPY_ARRAY_WAS_PYTHON_LITERAL | NPY_ARRAY_WAS_PYTHON_STR)) {
         if (npy_update_operand_for_scalar(&ax, x, common_dt, NPY_SAFE_CASTING) < 0) {
             goto fail;
         }
         op_in[2] = ax;
     }
 
-    if (PyArray_FLAGS(ay) & NPY_ARRAY_WAS_PYTHON_LITERAL) {
+    if (PyArray_FLAGS(ay) & (NPY_ARRAY_WAS_PYTHON_LITERAL | NPY_ARRAY_WAS_PYTHON_STR)) {
         if (npy_update_operand_for_scalar(&ay, y, common_dt, NPY_SAFE_CASTING) < 0) {
             goto fail;
         }
@@ -3320,8 +3637,6 @@ PyArray_Where(PyObject *condition, PyObject *x, PyObject *y)
     }
     /* `PyArray_DescrFromType` cannot fail for simple builtin types: */
     PyArray_Descr * op_dt[4] = {common_dt, PyArray_DescrFromType(NPY_BOOL), x_dt, y_dt};
-
-    NPY_BEGIN_THREADS_DEF;
 
     iter =  NpyIter_MultiNew(
             4, op_in, flags, NPY_KEEPORDER, NPY_UNSAFE_CASTING,
@@ -3448,6 +3763,7 @@ PyArray_Where(PyObject *condition, PyObject *x, PyObject *y)
     return ret;
 
 fail:
+    NPY_END_THREADS;
     Py_DECREF(arr);
     Py_XDECREF(ax);
     Py_XDECREF(ay);
@@ -3495,7 +3811,7 @@ array_lexsort(PyObject *NPY_UNUSED(ignored), PyObject *const *args, Py_ssize_t l
 }
 
 static PyObject *
-array_can_cast_safely(PyObject *NPY_UNUSED(self),
+array_can_cast_safely(PyObject *self,
         PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames)
 {
     PyObject *from_obj = NULL;
@@ -3527,7 +3843,7 @@ array_can_cast_safely(PyObject *NPY_UNUSED(self),
          * TODO: `PyArray_IsScalar` should not be required for new dtypes.
          *       weak-promotion branch is in practice identical to dtype one.
          */
-        PyObject *descr = PyObject_GetAttr(from_obj, npy_interned_str.dtype);
+        PyObject *descr = PyObject_GetAttr(from_obj, get_module_state(self)->interned_str.dtype);
         if (descr == NULL) {
             goto finish;
         }
@@ -3565,6 +3881,88 @@ array_can_cast_safely(PyObject *NPY_UNUSED(self),
     Py_XDECREF(d1);
     Py_XDECREF(d2);
     return retobj;
+}
+
+/* Built-in dtypes do not override __bases__ or .type. */
+static int
+issubdtype_is_builtin_descr(PyObject *obj)
+{
+    return PyArray_DescrCheck(obj) &&
+            ((unsigned int)((PyArray_Descr *)obj)->type_num < NPY_NTYPES_LEGACY ||
+             Py_IS_TYPE(obj, (PyTypeObject *)&PyArray_StringDType));
+}
+
+/* Return the scalar type as a new reference. */
+static PyObject *
+issubdtype_scalar_type(PyObject *obj)
+{
+    if (issubdtype_is_builtin_descr(obj)) {
+        return Py_NewRef((PyObject *)((PyArray_Descr *)obj)->typeobj);
+    }
+    if (!PyUnicode_CheckExact(obj) && !PyBytes_CheckExact(obj) && obj != Py_None) {
+        int is_scalar = PyObject_IsSubclass(
+                obj, (PyObject *)&PyGenericArrType_Type);
+        if (is_scalar > 0) {
+            return Py_NewRef(obj);
+        }
+        if (is_scalar < 0) {
+            if (!PyErr_ExceptionMatches(PyExc_TypeError)) {
+                return NULL;
+            }
+            PyErr_Clear();
+        }
+    }
+
+    PyArray_Descr *descr;
+    if (!PyArray_DescrConverter(obj, &descr)) {
+        return NULL;
+    }
+    PyObject *result;
+    if (issubdtype_is_builtin_descr((PyObject *)descr)) {
+        result = Py_NewRef((PyObject *)descr->typeobj);
+    }
+    else {
+        /* User dtypes may override .type. */
+        result = PyObject_GetAttrString((PyObject *)descr, "type");
+    }
+    Py_DECREF(descr);
+    return result;
+}
+
+static PyObject *
+array_issubdtype(PyObject *NPY_UNUSED(dummy), PyObject *const *args,
+                Py_ssize_t len_args, PyObject *kwnames)
+{
+    PyObject *arg1, *arg2;
+    if (len_args == 2 && kwnames == NULL) {
+        arg1 = args[0];
+        arg2 = args[1];
+    }
+    else {
+        NPY_PREPARE_ARGPARSER;
+        if (npy_parse_arguments("issubdtype", args, len_args, kwnames,
+                {"arg1", NULL, &arg1}, {"arg2", NULL, &arg2}) < 0) {
+            return NULL;
+        }
+    }
+
+    PyObject *type1 = issubdtype_scalar_type(arg1);
+    if (type1 == NULL) {
+        return NULL;
+    }
+    PyObject *type2 = issubdtype_scalar_type(arg2);
+    if (type2 == NULL) {
+        Py_DECREF(type1);
+        return NULL;
+    }
+    /* Allow classes to customize subclass checks via __subclasscheck__. */
+    int result = PyObject_IsSubclass(type1, type2);
+    Py_DECREF(type1);
+    Py_DECREF(type2);
+    if (result < 0) {
+        return NULL;
+    }
+    return PyBool_FromLong(result);
 }
 
 static PyObject *
@@ -3851,7 +4249,7 @@ format_longfloat(PyObject *NPY_UNUSED(dummy), PyObject *args, PyObject *kwds)
  */
 static int _is_user_defined_string_array(PyArrayObject* array)
 {
-    if (NPY_DT_is_user_defined(PyArray_DESCR(array))) {
+    if (NPY_DT_is_user_defined(NPY_DTYPE(PyArray_DESCR(array)))) {
         PyTypeObject* scalar_type = NPY_DTYPE(PyArray_DESCR(array))->scalar_type;
         if (PyType_IsSubtype(scalar_type, &PyBytes_Type) ||
             PyType_IsSubtype(scalar_type, &PyUnicode_Type)) {
@@ -3963,43 +4361,73 @@ compare_chararrays(PyObject *NPY_UNUSED(dummy), PyObject *args, PyObject *kwds)
 }
 
 static PyObject *
-_vec_string_with_args(PyArrayObject* char_array, PyArray_Descr* type,
+_vec_string_with_args(PyObject* input, PyArray_Descr* type,
                       PyObject* method, PyObject* args)
 {
-    PyObject* broadcast_args[NPY_MAXARGS];
+    PyObject* broadcast_args[NPY_MAXARGS] = {NULL};
     PyArrayMultiIterObject* in_iter = NULL;
     PyArrayObject* result = NULL;
     PyArrayIterObject* out_iter = NULL;
-    Py_ssize_t i, n, nargs;
+    Py_ssize_t i, n, nargs = 0;
 
-    nargs = PySequence_Size(args) + 1;
-    if (nargs == -1 || nargs > NPY_MAXARGS) {
+    n = PySequence_Size(args);
+    if (n < 0) {
+        goto err;
+    }
+    if (n >= NPY_MAXARGS) {
         PyErr_Format(PyExc_ValueError,
                 "len(args) must be < %d", NPY_MAXARGS - 1);
-        Py_DECREF(type);
         goto err;
     }
 
-    broadcast_args[0] = (PyObject*)char_array;
-    for (i = 1; i < nargs; i++) {
-        PyObject* item = PySequence_GetItem(args, i-1);
+    nargs = n + 1;
+    int has_stringdtype = 0;
+    for (i = 0; i < nargs; i++) {
+        PyObject *item = i == 0 ? Py_NewRef(input)
+                               : PySequence_GetItem(args, i-1);
         if (item == NULL) {
-            Py_DECREF(type);
             goto err;
         }
+        /* Keep Python strings intact until we know the other operands. */
+        if (!PyUnicode_CheckExact(item)) {
+            PyArrayObject *array = (PyArrayObject *)PyArray_FROM_O(item);
+            Py_DECREF(item);
+            if (array == NULL) {
+                goto err;
+            }
+            has_stringdtype |= NPY_DTYPE(PyArray_DESCR(array)) == &PyArray_StringDType;
+            item = (PyObject *)array;
+        }
         broadcast_args[i] = item;
-        Py_DECREF(item);
     }
-    in_iter = (PyArrayMultiIterObject*)PyArray_MultiIterFromObjects
-        (broadcast_args, nargs, 0);
+    if (has_stringdtype) {
+        /* Object scalars retain Python strings without copying or losing NULs.
+         * They are only broadcast operands; output dtype selection is unchanged.
+         */
+        for (i = 0; i < nargs; i++) {
+            if (!PyUnicode_CheckExact(broadcast_args[i])) {
+                continue;
+            }
+            PyObject *array = PyArray_FROM_OT(broadcast_args[i], NPY_OBJECT);
+            if (array == NULL) {
+                goto err;
+            }
+            Py_SETREF(broadcast_args[i], array);
+        }
+    }
+    in_iter = (PyArrayMultiIterObject*)PyArray_MultiIterFromObjects(
+            broadcast_args, nargs, 0);
     if (in_iter == NULL) {
-        Py_DECREF(type);
         goto err;
+    }
+    for (i = 0; i < nargs; i++) {
+        Py_CLEAR(broadcast_args[i]);
     }
     n = in_iter->numiter;
 
     result = (PyArrayObject*)PyArray_SimpleNewFromDescr(in_iter->nd,
             in_iter->dimensions, type);
+    type = NULL;  /* PyArray_SimpleNewFromDescr steals type. */
     if (result == NULL) {
         goto err;
     }
@@ -4051,6 +4479,10 @@ _vec_string_with_args(PyArrayObject* char_array, PyArray_Descr* type,
     return (PyObject*)result;
 
  err:
+    for (i = 0; i < nargs; i++) {
+        Py_XDECREF(broadcast_args[i]);
+    }
+    Py_XDECREF(type);
     Py_XDECREF(in_iter);
     Py_XDECREF(out_iter);
     Py_XDECREF(result);
@@ -4173,7 +4605,12 @@ _vec_string(PyObject *NPY_UNUSED(dummy), PyObject *args, PyObject *NPY_UNUSED(kw
         result = _vec_string_no_args(char_array, type, method);
     }
     else if (PySequence_Check(args_seq)) {
-        result = _vec_string_with_args(char_array, type, method, args_seq);
+        /* Pass the original Python string so broadcasting can preserve it. */
+        PyObject *input = PyTuple_GET_ITEM(args, 0);
+        if (!PyUnicode_CheckExact(input)) {
+            input = (PyObject *)char_array;
+        }
+        result = _vec_string_with_args(input, type, method, args_seq);
     }
     else {
         Py_DECREF(type);
@@ -4289,7 +4726,7 @@ array_shares_memory_impl(PyObject *args, PyObject *kwds, Py_ssize_t default_max_
     }
     else if (result == MEM_OVERLAP_TOO_HARD) {
         if (raise_exceptions) {
-            PyErr_SetString(npy_static_pydata.TooHardError,
+            PyErr_SetString(_npy_module_state->static_pydata.TooHardError,
                             "Exceeded max_work");
             return NULL;
         }
@@ -4345,6 +4782,97 @@ normalize_axis_index(PyObject *NPY_UNUSED(self),
     }
 
     return PyLong_FromLong(axis);
+}
+
+
+static int
+resolve_part_view_descr(
+        PyBoundArrayMethodObject *meth, PyArray_Descr *descr,
+        PyArray_Descr **part_descr, npy_intp *view_offset)
+{
+    PyArray_Descr *descrs[2] = {descr, NULL};
+    PyArray_Descr *loop_descrs[2] = {NULL, NULL};
+    int res = meth->method->resolve_descriptors(
+            meth->method, meth->dtypes, descrs, loop_descrs, view_offset);
+    if (res < 0) {
+        return -1;
+    }
+
+    Py_DECREF(loop_descrs[0]);
+    *part_descr = loop_descrs[1];
+    return 0;
+}
+
+
+/*
+ * Resolve the descriptor for a dtype's `.real` or `.imag` method and
+ * indicate whether the result is a view (1), not a view (0), or errored (-1).
+ */
+static int
+resolve_view_part_descr(
+        PyBoundArrayMethodObject *meth, PyArray_Descr *descr,
+        PyArray_Descr **part_descr)
+{
+    if (meth == NULL) {
+        return 0;
+    }
+    npy_intp view_offset = NPY_MIN_INTP;
+    if (resolve_part_view_descr(meth, descr, part_descr, &view_offset) < 0) {
+        return -1;
+    }
+    return view_offset != NPY_MIN_INTP;
+}
+
+
+/*
+ * Resolve the real counterpart dtype for dtypes that expose compatible
+ * `.real`/`.imag` views. If not available, returns the input dtype unchanged
+ * (i.e. assume already a real dtype).
+ */
+static PyObject *
+_finfo_get_realdtype(PyObject *NPY_UNUSED(self), PyObject *descr_obj)
+{
+    if (!PyArray_DescrCheck(descr_obj)) {
+        PyErr_SetString(PyExc_TypeError, "Argument must be a dtype");
+        return NULL;
+    }
+    PyArray_Descr *descr = (PyArray_Descr *)descr_obj;
+    PyArray_Descr *real_descr = NULL;
+    PyArray_Descr *imag_descr = NULL;
+    PyArray_Descr *ret = NULL;
+
+    int real_is_view = resolve_view_part_descr(
+            NPY_DT_SLOTS(NPY_DTYPE(descr))->real_meth, descr, &real_descr);
+    if (real_is_view < 0) {
+        goto finish;
+    }
+    if (!real_is_view) {
+        ret = descr;
+        goto finish;
+    }
+
+    int imag_is_view = resolve_view_part_descr(
+            NPY_DT_SLOTS(NPY_DTYPE(descr))->imag_meth, descr, &imag_descr);
+    if (imag_is_view < 0) {
+        goto finish;
+    }
+    if (!imag_is_view) {
+        ret = descr;
+        goto finish;
+    }
+
+    if (PyArray_EquivTypes(real_descr, imag_descr)) {
+        ret = real_descr;
+    }
+    else {
+        ret = descr;
+    }
+
+  finish:
+    Py_XINCREF(ret);
+    Py_XDECREF(real_descr);
+    Py_XDECREF(imag_descr);
+    return (PyObject *)ret;
 }
 
 
@@ -4414,8 +4942,9 @@ _populate_finfo_constants(PyObject *NPY_UNUSED(self), PyObject *args)
                 goto fail;
             }
             if (res == 0) {
-                buffer_data += elsize;  // Move to next element
-                continue;
+                PyErr_Format(PyExc_ValueError,
+                    "data type %R not compatible with finfo", descr);
+                goto fail;
             }
             // Return as 0-d array item to preserve numpy scalar type
             value_obj = PyArray_ToScalar(buffer_data, buffer_array);
@@ -4428,7 +4957,9 @@ _populate_finfo_constants(PyObject *NPY_UNUSED(self), PyObject *args)
                 goto fail;
             }
             if (res == 0) {
-                continue;
+                PyErr_Format(PyExc_ValueError,
+                    "data type %R not compatible with finfo", descr);
+                goto fail;
             }
             value_obj = PyLong_FromSsize_t(int_value);
         }
@@ -4451,14 +4982,15 @@ _populate_finfo_constants(PyObject *NPY_UNUSED(self), PyObject *args)
 
 
 static PyObject *
-_set_numpy_warn_if_no_mem_policy(PyObject *NPY_UNUSED(self), PyObject *arg)
+_set_numpy_warn_if_no_mem_policy(PyObject *self, PyObject *arg)
 {
     int res = PyObject_IsTrue(arg);
     if (res < 0) {
         return NULL;
     }
-    int old_value = npy_global_state.warn_if_no_mem_policy;
-    npy_global_state.warn_if_no_mem_policy = res;
+    multiarray_umath_state *state = get_module_state(self);
+    int old_value = state->global_state.warn_if_no_mem_policy;
+    state->global_state.warn_if_no_mem_policy = res;
     if (old_value) {
         Py_RETURN_TRUE;
     }
@@ -4488,7 +5020,8 @@ _blas_supports_fpe(PyObject *NPY_UNUSED(self), PyObject *arg) {
 
 
 static PyObject *
-_reload_guard(PyObject *NPY_UNUSED(self), PyObject *NPY_UNUSED(args)) {
+_reload_guard(PyObject *self, PyObject *NPY_UNUSED(args)) {
+    multiarray_umath_state *state = get_module_state(self);
     if (PyThreadState_Get()->interp != PyInterpreterState_Main()) {
         if (PyErr_WarnEx(PyExc_UserWarning,
                 "NumPy was imported from a Python sub-interpreter but "
@@ -4503,10 +5036,10 @@ _reload_guard(PyObject *NPY_UNUSED(self), PyObject *NPY_UNUSED(args)) {
             return NULL;
         }
         /* No need to give the other warning in a sub-interpreter as well... */
-        npy_global_state.reload_guard_initialized = 1;
+        state->global_state.reload_guard_initialized = 1;
         Py_RETURN_NONE;
     }
-    if (npy_global_state.reload_guard_initialized) {
+    if (state->global_state.reload_guard_initialized) {
         if (PyErr_WarnEx(PyExc_UserWarning,
                 "The NumPy module was reloaded (imported a second time). "
                 "This can in some cases result in small but subtle issues "
@@ -4514,12 +5047,135 @@ _reload_guard(PyObject *NPY_UNUSED(self), PyObject *NPY_UNUSED(args)) {
             return NULL;
         }
     }
-    npy_global_state.reload_guard_initialized = 1;
+    state->global_state.reload_guard_initialized = 1;
     Py_RETURN_NONE;
 }
 
 
+/*
+ * _wrapit(obj, method, *args, **kwds): convert `obj` to a base-class
+ * array (via the array converter), call `method` on the result, and wrap
+ * the return value following the converter's policy.  Used by dispatched
+ * functions that are implemented as an ndarray method (np.take,
+ * np.argsort, ...) when the input is not an ndarray.
+ */
+static PyObject *
+array__wrapit(PyObject *NPY_UNUSED(self),
+        PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames)
+{
+    Py_ssize_t nargs = PyVectorcall_NARGS(len_args);
+    if (nargs < 2) {
+        PyErr_SetString(PyExc_TypeError,
+                "_wrapit requires at least (obj, method) arguments");
+        return NULL;
+    }
+    PyObject *res = NULL, *arrays = NULL, *method_res = NULL;
+    multiarray_umath_state *state = _npy_module_state;
+
+    PyObject *conv = PyObject_Vectorcall(
+            (PyObject *)state->PyArrayArrayConverter_Type, args, 1, NULL);
+    if (conv == NULL) {
+        return NULL;
+    }
+    /*
+     * conv.as_arrays(subok=False): as _wrapfunc already tried the method,
+     * subok=True is maybe quite reasonable here, but this follows what the
+     * previous Python implementation did.  TODO: revisit this.
+     */
+    PyObject *as_arrays_stack[2] = {conv, Py_False};
+    arrays = PyObject_VectorcallMethod(
+            state->interned_str.as_arrays, as_arrays_stack,
+            1 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+            state->static_pydata.wrapit_kwnames_subok);
+    if (arrays == NULL) {
+        goto finish;
+    }
+    if (!PyTuple_CheckExact(arrays) || PyTuple_GET_SIZE(arrays) != 1) {
+        PyErr_SetString(PyExc_RuntimeError,
+                "as_arrays did not return a 1-tuple");
+        goto finish;
+    }
+    PyObject *bound = PyObject_GetAttr(PyTuple_GET_ITEM(arrays, 0), args[1]);
+    if (bound == NULL) {
+        goto finish;
+    }
+    method_res = PyObject_Vectorcall(bound, args + 2, nargs - 2, kwnames);
+    Py_DECREF(bound);
+    if (method_res == NULL) {
+        goto finish;
+    }
+    /* conv.wrap(method_res, to_scalar=False) */
+    PyObject *wrap_stack[3] = {conv, method_res, Py_False};
+    res = PyObject_VectorcallMethod(
+            state->interned_str.wrap, wrap_stack,
+            2 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+            state->static_pydata.wrapit_kwnames_to_scalar);
+
+  finish:
+    Py_XDECREF(method_res);
+    Py_XDECREF(arrays);
+    Py_DECREF(conv);
+    return res;
+}
+
+
+/*
+ * _wrapfunc(obj, method, *args, **kwds): look up `method` on `obj` and
+ * call it with the remaining arguments; fall back to _wrapit (the
+ * conversion path) when the attribute is missing or the call raises
+ * TypeError (e.g. a same-named method with an incompatible signature,
+ * as seen with pandas), chaining the original TypeError when the
+ * fallback itself fails.
+ */
+static PyObject *
+array__wrapfunc(PyObject *self,
+        PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames)
+{
+    Py_ssize_t nargs = PyVectorcall_NARGS(len_args);
+    if (nargs < 2) {
+        PyErr_SetString(PyExc_TypeError,
+                "_wrapfunc requires at least (obj, method) arguments");
+        return NULL;
+    }
+    PyObject *bound;
+    if (PyObject_GetOptionalAttr(args[0], args[1], &bound) < 0) {
+        return NULL;
+    }
+    if (bound == NULL) {
+        /* No such method: use the conversion path. */
+        return array__wrapit(self, args, len_args, kwnames);
+    }
+    PyObject *res = PyObject_Vectorcall(bound, args + 2, nargs - 2, kwnames);
+    Py_DECREF(bound);
+    if (res != NULL || !PyErr_ExceptionMatches(PyExc_TypeError)) {
+        return res;
+    }
+    /*
+     * A same-named method with an incompatible signature (e.g. pandas):
+     * retry via the conversion path.  The Python implementation called
+     * _wrapit from within the `except TypeError:` clause; mirror that by
+     * making the TypeError the currently handled exception while the
+     * fallback runs, so that any exception it raises implicitly chains
+     * the TypeError as `__context__` (preserving nested context chains).
+     */
+    PyObject *typeerror = PyErr_GetRaisedException();
+    PyObject *prev = PyErr_GetHandledException();
+    PyErr_SetHandledException(typeerror);
+    res = array__wrapit(self, args, len_args, kwnames);
+    PyErr_SetHandledException(prev);
+    Py_XDECREF(prev);
+    Py_DECREF(typeerror);
+    return res;
+}
+
+
 static struct PyMethodDef array_module_methods[] = {
+    {"_wrapfunc",
+        (PyCFunction)array__wrapfunc,
+        METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"_wrapit",
+        (PyCFunction)array__wrapit,
+        METH_FASTCALL | METH_KEYWORDS, NULL},
     {"_get_implementing_args",
         (PyCFunction)array__get_implementing_args,
         METH_VARARGS, NULL},
@@ -4580,6 +5236,9 @@ static struct PyMethodDef array_module_methods[] = {
     {"lexsort",
         (PyCFunction)array_lexsort,
         METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"issubdtype",
+        (PyCFunction)array_issubdtype,
+        METH_FASTCALL | METH_KEYWORDS, NULL},
     {"putmask",
         (PyCFunction)array_putmask,
         METH_FASTCALL | METH_KEYWORDS, NULL},
@@ -4609,6 +5268,9 @@ static struct PyMethodDef array_module_methods[] = {
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"correlate2",
         (PyCFunction)array_correlate2,
+        METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"correlatelags",
+        (PyCFunction)array_correlatelags,
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"frombuffer",
         (PyCFunction)array_frombuffer,
@@ -4672,8 +5334,6 @@ static struct PyMethodDef array_module_methods[] = {
         "indicated by mask."},
     {"bincount", (PyCFunction)arr_bincount,
         METH_FASTCALL | METH_KEYWORDS, NULL},
-    {"_monotonicity", (PyCFunction)arr__monotonicity,
-        METH_VARARGS | METH_KEYWORDS, NULL},
     {"interp", (PyCFunction)arr_interp,
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"interp_complex", (PyCFunction)arr_interp_complex,
@@ -4694,10 +5354,19 @@ static struct PyMethodDef array_module_methods[] = {
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"_get_castingimpl",  (PyCFunction)_get_castingimpl,
         METH_VARARGS | METH_KEYWORDS, NULL},
+    {"_get_all_cast_information", _get_all_cast_information,
+        METH_NOARGS,
+        "Return a list with info on all available casts. Some of the info "
+        "may differ for an actual cast if it uses value-based casting "
+        "(flexible types)."},
+    {"_is_view_safe_cast",  (PyCFunction)_is_view_safe_cast,
+        METH_FASTCALL, NULL},
     {"_load_from_filelike", (PyCFunction)_load_from_filelike,
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"_populate_finfo_constants", (PyCFunction)_populate_finfo_constants,
         METH_VARARGS, NULL},
+    {"_finfo_get_realdtype", (PyCFunction)_finfo_get_realdtype,
+        METH_O, NULL},
     /* from umath */
     {"frompyfunc",
         (PyCFunction) ufunc_frompyfunc,
@@ -4730,6 +5399,10 @@ static struct PyMethodDef array_module_methods[] = {
         "Give a warning on reload and big warning in sub-interpreters."},
     {"from_dlpack", (PyCFunction)from_dlpack,
         METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"_register_dlpack_dtype", (PyCFunction)_register_dlpack_dtype,
+        METH_VARARGS, NULL},
+    {"_dlpack_registry_replace", (PyCFunction)_dlpack_registry_replace,
+        METH_VARARGS, "unsafe testing helper to swap out dlpack registry"},
     {"_unique_hash",  (PyCFunction)array__unique_hash,
         METH_FASTCALL | METH_KEYWORDS, "Collect unique values via a hash map."},
     {NULL, NULL, 0, NULL}                /* sentinel */
@@ -4902,17 +5575,16 @@ set_flaginfo(PyObject *d)
     return;
 }
 
-// static variables are automatically zero-initialized
-NPY_VISIBILITY_HIDDEN npy_global_state_struct npy_global_state;
+NPY_VISIBILITY_HIDDEN multiarray_umath_state *_npy_module_state = NULL;
 
 static int
-initialize_global_state(void) {
+initialize_global_state(multiarray_umath_state *state) {
     char *env = getenv("NUMPY_WARN_IF_NO_MEM_POLICY");
     if ((env != NULL) && (strncmp(env, "1", 1) == 0)) {
-        npy_global_state.warn_if_no_mem_policy = 1;
+        state->global_state.warn_if_no_mem_policy = 1;
     }
     else {
-        npy_global_state.warn_if_no_mem_policy = 0;
+        state->global_state.warn_if_no_mem_policy = 0;
     }
 
     return 0;
@@ -4920,17 +5592,112 @@ initialize_global_state(void) {
 
 static int module_loaded = 0;
 
+/*
+ * The module state is never torn down: the static types and the PyArray_API
+ * table keep using objects it holds.  Hence the 1 branch, where the slots are
+ * no-ops so an unbalanced Py_DECREF cannot clear the state either.  Switch to
+ * 0 once the state can be torn down.
+ */
+#if 1
 static int
-_multiarray_umath_exec(PyObject *m) {
-    PyObject *d, *s, *c_api;
+multiarray_umath_traverse(PyObject *NPY_UNUSED(m), visitproc NPY_UNUSED(visit),
+                          void *NPY_UNUSED(arg))
+{
+    return 0;
+}
 
-    // https://docs.python.org/3/howto/isolating-extensions.html#opt-out-limiting-to-one-module-object-per-process
-    if (module_loaded) {
-        PyErr_SetString(PyExc_ImportError,
-                        "cannot load module more than once per process");
-        return -1;
+static int
+multiarray_umath_clear(PyObject *NPY_UNUSED(m))
+{
+    return 0;
+}
+
+static void
+multiarray_umath_free(void *NPY_UNUSED(m))
+{
+}
+#else
+static int
+multiarray_umath_traverse(PyObject *m, visitproc visit, void *arg)
+{
+    multiarray_umath_state *state = get_module_state(m);
+
+#define NPY_VISIT_FIELD(name) Py_VISIT(state->interned_str.name);
+    NPY_INTERNED_STR_FIELDS(NPY_VISIT_FIELD)
+#undef NPY_VISIT_FIELD
+    for (int i = 0; i < NPY_ERRMODE_STRING_COUNT; i++) {
+        Py_VISIT(state->interned_str.errmode_strings[i]);
     }
-    module_loaded = 1;
+    for (int i = 0; i < NPY_SCALAR_METHOD_COUNT; i++) {
+        Py_VISIT(state->interned_str.scalar_method_names[i]);
+    }
+
+#define NPY_VISIT_FIELD(name) Py_VISIT(state->static_pydata.name);
+    NPY_STATIC_PYDATA_FIELDS(NPY_VISIT_FIELD)
+#undef NPY_VISIT_FIELD
+
+#define NPY_VISIT_FIELD(name) Py_VISIT(state->runtime_imports.name);
+    NPY_RUNTIME_IMPORTS_FIELDS(NPY_VISIT_FIELD)
+#undef NPY_VISIT_FIELD
+
+#define NPY_VISIT_FIELD(name) Py_VISIT(state->name);
+    NPY_MODULE_STATE_OBJECT_FIELDS(NPY_VISIT_FIELD)
+    NPY_MODULE_STATE_TYPE_FIELDS(NPY_VISIT_FIELD)
+#undef NPY_VISIT_FIELD
+
+#define NPY_VISIT_FIELD(name) Py_VISIT(state->n_ops.name);
+    NPY_N_OPS_FIELDS(NPY_VISIT_FIELD)
+#undef NPY_VISIT_FIELD
+
+    return 0;
+}
+
+static int
+multiarray_umath_clear(PyObject *m)
+{
+    multiarray_umath_state *state = get_module_state(m);
+
+#define NPY_CLEAR_FIELD(name) Py_CLEAR(state->interned_str.name);
+    NPY_INTERNED_STR_FIELDS(NPY_CLEAR_FIELD)
+#undef NPY_CLEAR_FIELD
+    for (int i = 0; i < NPY_ERRMODE_STRING_COUNT; i++) {
+        Py_CLEAR(state->interned_str.errmode_strings[i]);
+    }
+    for (int i = 0; i < NPY_SCALAR_METHOD_COUNT; i++) {
+        Py_CLEAR(state->interned_str.scalar_method_names[i]);
+    }
+
+#define NPY_CLEAR_FIELD(name) Py_CLEAR(state->static_pydata.name);
+    NPY_STATIC_PYDATA_FIELDS(NPY_CLEAR_FIELD)
+#undef NPY_CLEAR_FIELD
+
+#define NPY_CLEAR_FIELD(name) Py_CLEAR(state->runtime_imports.name);
+    NPY_RUNTIME_IMPORTS_FIELDS(NPY_CLEAR_FIELD)
+#undef NPY_CLEAR_FIELD
+
+#define NPY_CLEAR_FIELD(name) Py_CLEAR(state->name);
+    NPY_MODULE_STATE_OBJECT_FIELDS(NPY_CLEAR_FIELD)
+    NPY_MODULE_STATE_TYPE_FIELDS(NPY_CLEAR_FIELD)
+#undef NPY_CLEAR_FIELD
+
+#define NPY_CLEAR_FIELD(name) Py_CLEAR(state->n_ops.name);
+    NPY_N_OPS_FIELDS(NPY_CLEAR_FIELD)
+#undef NPY_CLEAR_FIELD
+
+    return 0;
+}
+
+static void
+multiarray_umath_free(void *m)
+{
+    multiarray_umath_clear((PyObject *)m);
+    _npy_module_state = NULL;
+}
+#endif
+
+static int
+_multiarray_umath_exec_impl(PyObject *m, multiarray_umath_state *state) {
+    PyObject *d, *s, *c_api;
 
     /* Initialize CPU features */
     if (npy_cpu_init() < 0) {
@@ -4971,11 +5738,7 @@ _multiarray_umath_exec(PyObject *m) {
         return -1;
     }
 
-    if (initialize_global_state() < 0) {
-        return -1;
-    }
-
-    if (init_import_mutex() < 0) {
+    if (initialize_global_state(state) < 0) {
         return -1;
     }
 
@@ -4989,7 +5752,7 @@ _multiarray_umath_exec(PyObject *m) {
         return -1;
     }
     PyUFunc_Type.tp_dict = Py_BuildValue(
-        "{ON}", npy_interned_str.__signature__, s);
+        "{ON}", state->interned_str.__signature__, s);
     if (PyUFunc_Type.tp_dict == NULL) {
         return -1;
     }
@@ -5026,7 +5789,6 @@ _multiarray_umath_exec(PyObject *m) {
     PyArrayIter_Type.tp_iter = PyObject_SelfIter;
     NpyIter_Type.tp_iter = PyObject_SelfIter;
     PyArrayMultiIter_Type.tp_iter = PyObject_SelfIter;
-    PyArrayMultiIter_Type.tp_free = PyArray_free;
     if (PyType_Ready(&PyArrayIter_Type) < 0) {
         return -1;
     }
@@ -5044,11 +5806,10 @@ _multiarray_umath_exec(PyObject *m) {
         return -1;
     }
 
-    if (PyType_Ready(&PyArrayFlags_Type) < 0) {
+    if (init_arrayflags_type(m) < 0) {
         return -1;
     }
-    NpyBusDayCalendar_Type.tp_new = PyType_GenericNew;
-    if (PyType_Ready(&NpyBusDayCalendar_Type) < 0) {
+    if (init_busdaycalendar_type(m) < 0) {
         return -1;
     }
 
@@ -5137,31 +5898,12 @@ _multiarray_umath_exec(PyObject *m) {
     PyDict_SetItemString(d, "broadcast",
                          (PyObject *)&PyArrayMultiIter_Type);
     PyDict_SetItemString(d, "dtype", (PyObject *)&PyArrayDescr_Type);
-    PyDict_SetItemString(d, "flagsobj", (PyObject *)&PyArrayFlags_Type);
+    PyDict_SetItemString(d, "flagsobj", (PyObject *)state->PyArrayFlags_Type);
 
     /* Business day calendar object */
     PyDict_SetItemString(d, "busdaycalendar",
-                            (PyObject *)&NpyBusDayCalendar_Type);
+                            (PyObject *)state->NpyBusDayCalendar_Type);
     set_flaginfo(d);
-
-    /* Finalize scalar types and expose them via namespace or typeinfo dict */
-    if (set_typeinfo(d) != 0) {
-        return -1;
-    }
-
-    if (PyType_Ready(&PyArrayFunctionDispatcher_Type) < 0) {
-        return -1;
-    }
-    PyDict_SetItemString(
-            d, "_ArrayFunctionDispatcher",
-            (PyObject *)&PyArrayFunctionDispatcher_Type);
-
-    if (PyType_Ready(&PyArrayArrayConverter_Type) < 0) {
-        return -1;
-    }
-    PyDict_SetItemString(
-            d, "_array_converter",
-            (PyObject *)&PyArrayArrayConverter_Type);
 
     if (PyType_Ready(&PyArrayMethod_Type) < 0) {
         return -1;
@@ -5169,9 +5911,37 @@ _multiarray_umath_exec(PyObject *m) {
     if (PyType_Ready(&PyBoundArrayMethod_Type) < 0) {
         return -1;
     }
-    if (initialize_and_map_pytypes_to_dtypes() < 0) {
+
+    /*
+     * Create the abstract DType classes and expose them on ``numpy.dtypes``.
+     * Must run before ``set_typeinfo`` so the legacy concrete DType classes
+     * can use them as ``tp_base`` directly.
+     */
+    if (initialize_abstract_dtypes(state) < 0) {
         return -1;
     }
+
+    /* Finalize scalar types and expose them via namespace or typeinfo dict */
+    if (set_typeinfo(d) != 0) {
+        return -1;
+    }
+    if (map_legacy_pytypes_to_dtypes() < 0) {
+        return -1;
+    }
+
+    if (init_array_function_dispatcher_type(m) < 0) {
+        return -1;
+    }
+    PyDict_SetItemString(
+            d, "_ArrayFunctionDispatcher",
+            (PyObject *)state->PyArrayFunctionDispatcher_Type);
+
+    if (init_array_converter_type(m) < 0) {
+        return -1;
+    }
+    PyDict_SetItemString(
+            d, "_array_converter",
+            (PyObject *)state->PyArrayArrayConverter_Type);
 
     if (PyArray_InitializeCasts() < 0) {
         return -1;
@@ -5200,8 +5970,9 @@ _multiarray_umath_exec(PyObject *m) {
      * Initialize the context-local current handler
      * with the default PyDataMem_Handler capsule.
      */
-    current_handler = PyContextVar_New("current_allocator", PyDataMem_DefaultHandler);
-    if (current_handler == NULL) {
+    state->current_handler = PyContextVar_New(
+            "current_allocator", PyDataMem_DefaultHandler);
+    if (state->current_handler == NULL) {
         return -1;
     }
 
@@ -5214,19 +5985,29 @@ _multiarray_umath_exec(PyObject *m) {
     }
 
     // initialize static references to ndarray.__array_*__ special methods
-    npy_static_pydata.ndarray_array_finalize = PyObject_GetAttrString(
+    state->static_pydata.ndarray_array_finalize = PyObject_GetAttrString(
             (PyObject *)&PyArray_Type, "__array_finalize__");
-    if (npy_static_pydata.ndarray_array_finalize == NULL) {
+    if (state->static_pydata.ndarray_array_finalize == NULL) {
         return -1;
     }
-    npy_static_pydata.ndarray_array_ufunc = PyObject_GetAttrString(
+    state->static_pydata.ndarray_array_ufunc = PyObject_GetAttrString(
             (PyObject *)&PyArray_Type, "__array_ufunc__");
-    if (npy_static_pydata.ndarray_array_ufunc == NULL) {
+    if (state->static_pydata.ndarray_array_ufunc == NULL) {
         return -1;
     }
-    npy_static_pydata.ndarray_array_function = PyObject_GetAttrString(
+    state->static_pydata.ndarray_array_function = PyObject_GetAttrString(
             (PyObject *)&PyArray_Type, "__array_function__");
-    if (npy_static_pydata.ndarray_array_function == NULL) {
+    if (state->static_pydata.ndarray_array_function == NULL) {
+        return -1;
+    }
+    state->static_pydata.ndarray_set_dtype = PyObject_GetAttrString(
+            (PyObject *)&PyArray_Type, "_set_dtype");
+    if (state->static_pydata.ndarray_set_dtype == NULL) {
+        return -1;
+    }
+    state->static_pydata.ndarray_dtype_descr = PyObject_GetAttrString(
+            (PyObject *)&PyArray_Type, "dtype");
+    if (state->static_pydata.ndarray_dtype_descr == NULL) {
         return -1;
     }
 
@@ -5242,24 +6023,24 @@ _multiarray_umath_exec(PyObject *m) {
 
     if (npy_cache_import_runtime(
             "numpy.dtypes", "_add_dtype_helper",
-            &npy_runtime_imports._add_dtype_helper) == -1) {
+            &state->runtime_imports._add_dtype_helper) == -1) {
         return -1;
     }
 
     if (PyObject_CallFunction(
-            npy_runtime_imports._add_dtype_helper,
+            NPY_ATOMIC_LOAD_PTR_RELAXED(state->runtime_imports._add_dtype_helper),
             "Os", (PyObject *)&PyArray_StringDType, NULL) == NULL) {
         return -1;
     }
     PyDict_SetItemString(d, "StringDType", (PyObject *)&PyArray_StringDType);
 
     // initialize static reference to a zero-like array
-    npy_static_pydata.zero_pyint_like_arr = PyArray_ZEROS(
+    state->static_pydata.zero_pyint_like_arr = PyArray_ZEROS(
             0, NULL, NPY_DEFAULT_INT, NPY_FALSE);
-    if (npy_static_pydata.zero_pyint_like_arr == NULL) {
+    if (state->static_pydata.zero_pyint_like_arr == NULL) {
         return -1;
     }
-    ((PyArrayObject_fields *)npy_static_pydata.zero_pyint_like_arr)->flags |=
+    ((PyArrayObject_fields *)state->static_pydata.zero_pyint_like_arr)->flags |=
             (NPY_ARRAY_WAS_PYTHON_INT|NPY_ARRAY_WAS_INT_AND_REPLACED);
 
     if (verify_static_structs_initialized() < 0) {
@@ -5270,7 +6051,7 @@ _multiarray_umath_exec(PyObject *m) {
      * Export the API tables
      */
     c_api = PyCapsule_New((void *)PyArray_API, NULL, NULL);
-    /* The dtype API is not auto-filled/generated via Python scripts: */
+    /* Fill the DType slots at runtime, after DType initialization. */
     _fill_dtype_api(PyArray_API);
     if (c_api == NULL) {
         return -1;
@@ -5291,6 +6072,33 @@ _multiarray_umath_exec(PyObject *m) {
     return 0;
 }
 
+static int
+_multiarray_umath_exec(PyObject *m) {
+    if (module_loaded) {
+        PyErr_SetString(PyExc_ImportError,
+                        "cannot load module more than once per process");
+        return -1;
+    }
+    module_loaded = 1;
+
+    /*
+     * Deallocating the module also frees the module state, so leak a
+     * reference to keep it valid for the life of the process.
+     */
+    Py_INCREF(m);
+
+    multiarray_umath_state *state = get_module_state(m);
+    _npy_module_state = state;
+
+    if (_multiarray_umath_exec_impl(m, state) < 0) {
+        _npy_module_state = NULL;
+        Py_DECREF(m);
+        return -1;
+    }
+
+    return 0;
+}
+
 static struct PyModuleDef_Slot _multiarray_umath_slots[] = {
     {Py_mod_exec, _multiarray_umath_exec},
 #if PY_VERSION_HEX >= 0x030c00f0  // Python 3.12+
@@ -5304,11 +6112,14 @@ static struct PyModuleDef_Slot _multiarray_umath_slots[] = {
 };
 
 static struct PyModuleDef moduledef = {
-    .m_base = PyModuleDef_HEAD_INIT,
-    .m_name = "_multiarray_umath",
-    .m_size = 0,
-    .m_methods = array_module_methods,
-    .m_slots = _multiarray_umath_slots,
+    .m_base     = PyModuleDef_HEAD_INIT,
+    .m_name     = "_multiarray_umath",
+    .m_size     = sizeof(multiarray_umath_state),
+    .m_methods  = array_module_methods,
+    .m_slots    = _multiarray_umath_slots,
+    .m_traverse = multiarray_umath_traverse,
+    .m_clear    = multiarray_umath_clear,
+    .m_free     = multiarray_umath_free,
 };
 
 PyMODINIT_FUNC PyInit__multiarray_umath(void) {

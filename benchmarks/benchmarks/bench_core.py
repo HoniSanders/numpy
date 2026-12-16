@@ -3,6 +3,17 @@ import numpy as np
 from .common import Benchmark
 
 
+class IsSubDType(Benchmark):
+    params = [[np.dtype('f8'), np.float64, np.floating]] * 2
+    param_names = ['arg1', 'arg2']
+
+    def time_issubdtype(self, arg1, arg2):
+        # Time 100 calls, amortizing method and attribute-lookup overhead.
+        issubdtype = np.issubdtype
+        for _ in range(100):
+            issubdtype(arg1, arg2)
+
+
 class Core(Benchmark):
     def setup(self):
         self.l100 = range(100)
@@ -113,6 +124,49 @@ class Core(Benchmark):
         np.tril_indices(500)
 
 
+class SmallMethodDispatch(Benchmark):
+    # Small-array benchmarks for fromnumeric functions that dispatch to
+    # an ndarray method through the C helpers _wrapfunc/_wrapit
+    # (see gh-32165).
+    def setup(self):
+        self.a = np.arange(20)
+        self.m = np.ones((10, 10))
+        self.sorted = np.arange(20, dtype=np.float64)
+        self.lst = list(range(20))
+
+    def time_reshape(self):
+        np.reshape(self.a, (4, 5))
+
+    def time_transpose(self):
+        np.transpose(self.m)
+
+    def time_take(self):
+        np.take(self.a, [1, 2])
+
+    def time_argsort(self):
+        np.argsort(self.a)
+
+    def time_argmax_axis(self):
+        np.argmax(self.m, axis=0)
+
+    def time_searchsorted(self):
+        np.searchsorted(self.sorted, 5.5)
+
+    def time_cumsum(self):
+        np.cumsum(self.a)
+
+    def time_round(self):
+        np.round(self.a, 2)
+
+    def time_argsort_list(self):
+        # list input exercises the _wrapit conversion fallback
+        np.argsort(self.lst)
+
+    def time_cumsum_list(self):
+        # list input exercises the _wrapit conversion fallback
+        np.cumsum(self.lst)
+
+
 class Temporaries(Benchmark):
     def setup(self):
         self.amid = np.ones(50000)
@@ -148,6 +202,39 @@ class CorrConv(Benchmark):
 
     def time_convolve(self, size1, size2, mode):
         np.convolve(self.x1, self.x2, mode=mode)
+
+
+class CorrConvLags(Benchmark):
+    # Benchmarks for the lags API on np.correlate / np.convolve.
+    # Demonstrates the speedup of computing only a window of lags vs.
+    # computing 'full' and slicing.
+    params = [[1000, int(1e5)],   # size1 (longer signal)
+              [10, 100, 1000]]    # size2 (shorter signal / kernel)
+    param_names = ['size1', 'size2']
+
+    def setup(self, size1, size2):
+        self.x1 = np.linspace(0, 1, num=size1)
+        self.x2 = np.cos(np.linspace(0, 2 * np.pi, num=size2))
+        # A typical "small lag window" use case: just lags around 0.
+        self.lags_small = 5
+        # And a moderate window.
+        self.lags_med = max(10, size2 // 2)
+
+    def time_correlate_lags_small(self, size1, size2):
+        np.correlate(self.x1, self.x2, lags=self.lags_small)
+
+    def time_correlate_lags_med(self, size1, size2):
+        np.correlate(self.x1, self.x2, lags=self.lags_med)
+
+    def time_full_then_slice(self, size1, size2):
+        # The pre-existing way users had to do this: compute everything,
+        # throw away most of it.
+        full = np.correlate(self.x1, self.x2, mode='full')
+        center = len(self.x2) - 1  # index of lag 0 in 'full' output
+        _ = full[center - self.lags_small:center + self.lags_small + 1]
+
+    def time_convolve_lags_small(self, size1, size2):
+        np.convolve(self.x1, self.x2, lags=self.lags_small)
 
 
 class CountNonzero(Benchmark):

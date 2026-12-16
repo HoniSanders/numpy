@@ -6,15 +6,13 @@ import sys
 import warnings
 
 import pytest
-from hypothesis import given, settings
-from hypothesis.extra import numpy as hynp
-from hypothesis.strategies import sampled_from
 
 import numpy as np
-from numpy._core._rational_tests import rational
+from numpy._core._rational_tests import rational, rational2
 from numpy._utils import _pep440
 from numpy.exceptions import ComplexWarning
 from numpy.testing import (
+    IS_PYPY,
     _gen_alignment_data,
     assert_,
     assert_almost_equal,
@@ -23,6 +21,14 @@ from numpy.testing import (
     assert_raises,
     check_support_sve,
 )
+from numpy.testing._private.hypothesis_helpers import (
+    HAS_HYPOTHESIS,
+    given,
+    hynp,
+    sampled_from,
+    settings,
+)
+from numpy.testing._private.utils import LONG_DOUBLE_IS_IBM_DOUBLE_DOUBLE
 
 types = [np.bool, np.byte, np.ubyte, np.short, np.ushort, np.intc, np.uintc,
          np.int_, np.uint, np.longlong, np.ulonglong,
@@ -115,6 +121,7 @@ def check_ufunc_scalar_equivalence(op, arr1, arr2):
             assert_array_equal(scalar_res, res, strict=True)
 
 
+@pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis is not installed")
 @pytest.mark.slow
 @settings(max_examples=10000, deadline=2000)
 @given(sampled_from(binary_operators_for_scalars),
@@ -129,6 +136,7 @@ def test_array_scalar_ufunc_equivalence(op, arr1, arr2):
     check_ufunc_scalar_equivalence(op, arr1, arr2)
 
 
+@pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis is not installed")
 @pytest.mark.slow
 @given(sampled_from(binary_operators_for_scalars),
        hynp.scalar_dtypes(), hynp.scalar_dtypes())
@@ -519,9 +527,9 @@ class TestConversion:
             x = np.clongdouble(np.inf)
             assert_raises(OverflowError, int, x)
 
-    @pytest.mark.skipif(np.finfo(np.double) == np.finfo(np.longdouble),
+    @pytest.mark.skipif(np.dtype(np.double) == np.dtype(np.longdouble),
                         reason="long double is same as double")
-    @pytest.mark.skipif(platform.machine().startswith("ppc"),
+    @pytest.mark.skipif(LONG_DOUBLE_IS_IBM_DOUBLE_DOUBLE,
                         reason="IBM double double")
     def test_int_from_huge_longdouble(self):
         # Produce a longdouble that would overflow a double,
@@ -587,18 +595,18 @@ class TestConversion:
             assert_(not np.float32(1) == None)  # noqa: E711
             assert_(not np.str_('test') == None)  # noqa: E711
             # This is dubious (see below):
-            assert_(not np.datetime64('NaT') == None)  # noqa: E711
+            assert_(not np.datetime64('NaT', 'D') == None)  # noqa: E711
 
             assert_(np.float32(1) != None)  # noqa: E711
             assert_(np.str_('test') != None)  # noqa: E711
             # This is dubious (see below):
-            assert_(np.datetime64('NaT') != None)  # noqa: E711
+            assert_(np.datetime64('NaT', 'D') != None)  # noqa: E711
         assert_(len(w) == 0)
 
         # For documentation purposes, this is why the datetime is dubious.
         # At the time of deprecation this was no behaviour change, but
         # it has to be considered when the deprecations are done.
-        assert_(np.equal(np.datetime64('NaT'), None))
+        assert_(np.equal(np.datetime64('NaT', 'D'), None))
 
 
 #class TestRepr:
@@ -643,6 +651,7 @@ class TestRepr:
             self._test_type_repr(t)
 
 
+@pytest.mark.skipif(IS_PYPY, reason="sys.getsizeof() is not valid on PyPy")
 class TestSizeOf:
 
     def test_equal_nbytes(self):
@@ -663,8 +672,13 @@ class TestMultiply:
         # change.
         accepted_types = set(np.typecodes["AllInteger"])
         deprecated_types = {'?'}
+        datetime_types = set(np.typecodes['Datetime'])
         forbidden_types = (
-            set(np.typecodes["All"]) - accepted_types - deprecated_types)
+            set(np.typecodes["All"])
+            - accepted_types
+            - deprecated_types
+            - datetime_types
+        )
         forbidden_types -= {'V'}  # can't default-construct void scalars
 
         for seq_type in (list, tuple):
@@ -681,6 +695,11 @@ class TestMultiply:
 
             for numpy_type in forbidden_types:
                 i = np.dtype(numpy_type).type()
+                assert_raises(TypeError, operator.mul, seq, i)
+                assert_raises(TypeError, operator.mul, i, seq)
+
+            for numpy_type in datetime_types:
+                i = np.dtype(numpy_type).type(1, "D")
                 assert_raises(TypeError, operator.mul, seq, i)
                 assert_raises(TypeError, operator.mul, i, seq)
 
@@ -857,9 +876,10 @@ def recursionlimit(n):
         sys.setrecursionlimit(o)
 
 
+@pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis is not installed")
 @given(sampled_from(objecty_things),
        sampled_from(binary_operators_for_scalar_ints),
-       sampled_from(types + [rational]))
+       sampled_from(types + [rational, rational2]))
 @pytest.mark.thread_unsafe(reason="sets recursion limit globally")
 def test_operator_object_left(o, op, type_):
     try:
@@ -869,9 +889,10 @@ def test_operator_object_left(o, op, type_):
         pass
 
 
+@pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis is not installed")
 @given(sampled_from(objecty_things),
        sampled_from(binary_operators_for_scalar_ints),
-       sampled_from(types + [rational]))
+       sampled_from(types + [rational, rational2]))
 @pytest.mark.thread_unsafe(reason="sets recursion limit globally")
 def test_operator_object_right(o, op, type_):
     try:
@@ -881,6 +902,7 @@ def test_operator_object_right(o, op, type_):
         pass
 
 
+@pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis is not installed")
 @given(sampled_from(binary_operators_for_scalars),
        sampled_from(types),
        sampled_from(types))
@@ -1060,6 +1082,71 @@ def test_longdouble_complex():
     assert x + 1j == 1 + 1j
     assert 1j + x == 1 + 1j
 
+class TestCLongDoubleSetItem:
+    def test_clongdouble_precision(self):
+        # This tests that the precision of a long double is equivalent to the
+        # precision of the fields of a complex long double
+        s = "0.333333333333333333333333"
+        assert np.longdouble(s) == np.clongdouble(s).real
+
+    def test_from_clongdouble_scalar(self):
+        x = np.zeros(1, dtype=np.clongdouble)
+        py_val = 1.5 + 2.5j
+        x[0] = np.clongdouble(py_val)
+        assert np.allclose(x[0].real, py_val.real)
+        assert np.allclose(x[0].imag, py_val.imag)
+
+    def test_from_none(self):
+        x = np.zeros(1, dtype=np.clongdouble)
+        x[0] = None
+        assert np.isnan(x[0].real)
+        assert np.isnan(x[0].imag)
+
+    def test_from_string_complex(self):
+        x = np.zeros(1, dtype=np.clongdouble)
+        s = " ( 1.5+2.5j ) "
+        py_val = complex(s)
+        x[0] = s
+        assert np.allclose(complex(x[0]), py_val)
+
+    def test_from_byte_string(self):
+        x = np.zeros(1, dtype=np.clongdouble)
+        s_bytes = b"1.25+3.75j"
+        x[0] = s_bytes
+        assert x[0].real == np.longdouble("1.25")
+        assert x[0].imag == np.longdouble("3.75")
+
+    def test_from_integer(self):
+        x = np.zeros(1, dtype=np.clongdouble)
+        py_val = 42
+        x[0] = py_val
+        assert x[0].real == np.longdouble(py_val)
+        assert x[0].imag == 0
+
+    @pytest.mark.parametrize("bad_str", [
+        "not a number",
+        "(2+2j",  # Missing closing brackets
+        "2+5j )",  # Missing opening brackets
+        "3+4k",
+        "1.2.3+4j",
+        "2++3j",
+        "3j+3",
+        "3+-1j",
+        "1-j",
+        "1_000",
+        "1+2j\0",
+    ])
+    def test_error_on_bad_string(self, bad_str):
+        x = np.zeros(1, dtype=np.clongdouble)
+        with pytest.raises(ValueError):
+            x[0] = bad_str
+
+    def test_from_zerodim_array(self):
+        x = np.zeros(1, dtype=np.clongdouble)
+        py_val = 2.0 + 3.0j
+        y = np.array(np.clongdouble(py_val))
+        x[0] = y
+        assert np.allclose(complex(x[0]), py_val)
 
 @pytest.mark.parametrize(["__op__", "__rop__", "op", "cmp"], ops_with_names)
 @pytest.mark.parametrize("subtype", [float, int, complex, np.float16])

@@ -191,8 +191,6 @@ def ones(shape, dtype=None, order='C', *, device=None, like=None):
         .. versionadded:: 2.0.0
     ${ARRAY_FUNCTION_LIKE}
 
-        .. versionadded:: 1.20.0
-
     Returns
     -------
     out : ndarray
@@ -344,8 +342,6 @@ def full(shape, fill_value, dtype=None, order='C', *, device=None, like=None):
 
         .. versionadded:: 2.0.0
     ${ARRAY_FUNCTION_LIKE}
-
-        .. versionadded:: 1.20.0
 
     Returns
     -------
@@ -536,7 +532,8 @@ def count_nonzero(a, axis=None, *, keepdims=False):
 
     a = asanyarray(a)
 
-    # TODO: this works around .astype(bool) not working properly (gh-9847)
+    # This is a performance optimization for character dtypes
+    # TODO: this can be removed if the legacy fixed-width string dtypes are ever removed
     if np.issubdtype(a.dtype, np.character):
         a_bool = a != a.dtype.type()
     else:
@@ -550,8 +547,10 @@ def isfortran(a):
     """
     Check if the array is Fortran contiguous but *not* C contiguous.
 
-    This function is obsolete. If you only want to check if an array is Fortran
-    contiguous use ``a.flags.f_contiguous`` instead.
+    .. deprecated:: 2.6
+        `numpy.isfortran` is deprecated. Use ``a.flags.fnc`` instead, or
+        ``a.flags.f_contiguous`` if you only need to check for Fortran
+        contiguity.
 
     Parameters
     ----------
@@ -576,14 +575,14 @@ def isfortran(a):
     >>> a
     array([[1, 2, 3],
            [4, 5, 6]])
-    >>> np.isfortran(a)
+    >>> a.flags.fnc
     False
 
     >>> b = np.array([[1, 2, 3], [4, 5, 6]], order='F')
     >>> b
     array([[1, 2, 3],
            [4, 5, 6]])
-    >>> np.isfortran(b)
+    >>> b.flags.fnc
     True
 
 
@@ -593,22 +592,28 @@ def isfortran(a):
     >>> a
     array([[1, 2, 3],
            [4, 5, 6]])
-    >>> np.isfortran(a)
+    >>> a.flags.fnc
     False
     >>> b = a.T
     >>> b
     array([[1, 4],
            [2, 5],
            [3, 6]])
-    >>> np.isfortran(b)
+    >>> b.flags.fnc
     True
 
     C-ordered arrays evaluate as False even if they are also FORTRAN-ordered.
 
-    >>> np.isfortran(np.array([1, 2], order='F'))
+    >>> np.array([1, 2], order='F').flags.fnc
     False
 
     """
+    # Deprecated in NumPy 2.6, 2026-10-14
+    warnings.warn(
+        "numpy.isfortran is deprecated. Use a.flags.fnc instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return a.flags.fnc
 
 
@@ -713,12 +718,29 @@ def flatnonzero(a):
     return np.nonzero(np.ravel(a))[0]
 
 
-def _correlate_dispatcher(a, v, mode=None):
+def _check_lags(lags):
+    # Accept anything usable as an index (Python and NumPy integers, 0-d
+    # integer arrays), but not booleans, which would silently mean 0 or 1.
+    if isinstance(lags, (builtins.bool, nt.bool)):
+        raise TypeError("lags must be an integer")
+    try:
+        lags = operator.index(lags)
+    except TypeError:
+        raise TypeError("lags must be an integer") from None
+    if lags < 0:
+        raise ValueError("lags must be non-negative")
+    # The output has 2*lags + 1 entries, which must fit in an intp.
+    if lags > (sys.maxsize - 1) // 2:
+        raise ValueError("lags is too large")
+    return lags
+
+
+def _correlate_dispatcher(a, v, mode=None, *, lags=None):
     return (a, v)
 
 
 @array_function_dispatch(_correlate_dispatcher)
-def correlate(a, v, mode='valid'):
+def correlate(a, v, mode=None, *, lags=None):
     r"""
     Cross-correlation of two 1-dimensional sequences.
 
@@ -735,8 +757,18 @@ def correlate(a, v, mode='valid'):
     a, v : array_like
         Input sequences.
     mode : {'valid', 'same', 'full'}, optional
-        Refer to the `convolve` docstring.  Note that the default
-        is 'valid', unlike `convolve`, which uses 'full'.
+        Refer to the `convolve` docstring for the definitions of each mode.
+        When ``None`` (default), the function uses ``'valid'`` unless
+        ``lags`` is passed, in which case that argument controls the output
+        range.  Passing an explicit mode together with ``lags`` raises an
+        error.  Note that the default is ``'valid'``, unlike `convolve`,
+        which uses ``'full'``.
+    lags : int, optional
+        Lag window half-width.  An integer ``n`` requests the symmetric
+        inclusive window ``[-n, n]`` (``2*n+1`` lags total).  Lag ``k`` is
+        element ``k + len(v) - 1`` of the ``'full'`` output when that index
+        is in bounds, and zero otherwise.  Unlike for `convolve`, this
+        index depends on the length of `v` rather than of the shorter input.
 
     Returns
     -------
@@ -757,6 +789,17 @@ def correlate(a, v, mode='valid'):
     .. math:: c'_k = \sum_n a_{n} \cdot \overline{v_{n+k}}
 
     which is related to :math:`c_k` by :math:`c'_k = c_{-k}`.
+    For example:
+
+    >>> np.correlate([1, 1], [1, 2, 3, 4, 5, 6], "valid")
+    array([11,  9,  7,  5,  3])
+
+    Using NumPy's definition, the valid correlation values correspond to
+    the lags -4, -3, -2, -1, and 0, so the returned values correspond to
+    :math:`[c_{-4}, c_{-3}, c_{-2}, c_{-1}, c_0]`.
+
+    Under the alternative definition, :math:`c'_k = c_{-k}`, the same
+    correlation values are associated with the opposite lag sign.
 
     `numpy.correlate` may perform slowly in large arrays (i.e. n = 1e5)
     because it does not use the FFT to compute the convolution; in that case,
@@ -777,6 +820,11 @@ def correlate(a, v, mode='valid'):
     >>> np.correlate([1, 2, 3], [0, 1, 0.5], "full")
     array([0.5,  2. ,  3.5,  3. ,  0. ])
 
+    Only compute lags -1 through 1:
+
+    >>> np.correlate([1, 2, 3], [0, 1, 0.5], lags=1)
+    array([2. ,  3.5,  3. ])
+
     Using complex sequences:
 
     >>> np.correlate([1+1j, 2, 3-1j], [0, 1, 0.5j], 'full')
@@ -790,15 +838,21 @@ def correlate(a, v, mode='valid'):
     array([ 0.0+0.j ,  3.0+1.j ,  1.5+1.5j,  1.0+0.j ,  0.5+0.5j])
 
     """
-    return multiarray.correlate2(a, v, mode)
+    if lags is not None:
+        if mode is not None:
+            raise ValueError(
+                "lags cannot be used with an explicit mode")
+        return multiarray.correlatelags(a, v, _check_lags(lags))
+
+    return multiarray.correlate2(a, v, mode if mode is not None else 'valid')
 
 
-def _convolve_dispatcher(a, v, mode=None):
+def _convolve_dispatcher(a, v, mode=None, *, lags=None):
     return (a, v)
 
 
 @array_function_dispatch(_convolve_dispatcher)
-def convolve(a, v, mode='full'):
+def convolve(a, v, mode=None, *, lags=None):
     """
     Returns the discrete, linear convolution of two one-dimensional sequences.
 
@@ -817,6 +871,11 @@ def convolve(a, v, mode='full'):
     v : (M,) array_like
         Second one-dimensional input array.
     mode : {'full', 'valid', 'same'}, optional
+        When ``None`` (default), the function uses ``'full'`` unless
+        ``lags`` is passed, in which case that argument controls the output
+        range.  Passing an explicit mode together with ``lags`` raises an
+        error.
+
         'full':
           By default, mode is 'full'.  This returns the convolution
           at each point of overlap, with an output shape of (N+M-1,). At
@@ -832,6 +891,21 @@ def convolve(a, v, mode='full'):
           ``max(M, N) - min(M, N) + 1``.  The convolution product is only given
           for points where the signals overlap completely.  Values outside
           the signal boundary have no effect.
+
+        In terms of the lags used by ``lags`` below, with ``L = max(M, N)``
+        and ``S = min(M, N)``, these modes cover the half-open lag ranges
+        ``[-(S-1), L)`` ('full'), ``[-(S//2), L - S//2)`` ('same') and
+        ``[0, L-S+1)`` ('valid').
+
+    lags : int, optional
+        Lag window half-width.  An integer ``n`` requests the symmetric
+        inclusive window ``[-n, n]`` (``2*n+1`` lags total).  Lag ``k`` is
+        element ``k + min(M, N) - 1`` of the ``'full'`` output when that
+        index is in bounds, and zero otherwise, so lag 0 is
+        the first position where the shorter input fully overlaps the
+        longer one (the first element of ``'valid'``).  Equivalently, with
+        ``a`` the longer input, ``convolve(a, v, lags=n)`` equals
+        ``correlate(a, v[::-1].conj(), lags=n)``.
 
     Returns
     -------
@@ -886,6 +960,11 @@ def convolve(a, v, mode='full'):
     >>> np.convolve([1,2,3],[0,1,0.5], 'valid')
     array([2.5])
 
+    Only compute lags -1 through 1 (here the same as 'same'):
+
+    >>> np.convolve([1,2,3],[0,1,0.5], lags=1)
+    array([1. ,  2.5,  4. ])
+
     """
     a, v = array(a, copy=None, ndmin=1), array(v, copy=None, ndmin=1)
     if len(a) == 0:
@@ -894,7 +973,15 @@ def convolve(a, v, mode='full'):
         raise ValueError('v cannot be empty')
     if len(v) > len(a):
         a, v = v, a
-    return multiarray.correlate(a, v[::-1], mode)
+
+    if lags is not None:
+        if mode is not None:
+            raise ValueError(
+                "lags cannot be used with an explicit mode")
+        return multiarray.correlatelags(a, v[::-1], _check_lags(lags),
+                                        conjugate=False)
+
+    return multiarray.correlate(a, v[::-1], mode if mode is not None else 'full')
 
 
 def _outer_dispatcher(a, b, out=None):
@@ -1019,6 +1106,7 @@ def tensordot(a, b, axes=2):
           second to `b`. Both elements array_like must be of the same length.
           Each axis may appear at most once; repeated axes are not allowed.
           For example, ``axes=([1, 1], [0, 0])`` is invalid.
+
     Returns
     -------
     output : ndarray
@@ -1666,7 +1754,10 @@ def cross(a, b, axisa=-1, axisb=-1, axisc=-1, axis=None):
     b = asarray(b)
 
     if (a.ndim < 1) or (b.ndim < 1):
-        raise ValueError("At least one array has zero dimension")
+        raise ValueError(
+            "Input arrays must be at least 1-dimensional, but "
+            f"a.ndim = {a.ndim} and b.ndim = {b.ndim}"
+        )
 
     # Check axisa and axisb are within bounds
     axisa = normalize_axis_index(axisa, a.ndim, msg_prefix='axisa')
@@ -1830,26 +1921,28 @@ def fromfunction(function, shape, *, dtype=float, like=None, **kwargs):
     """
     Construct an array by executing a function over each coordinate.
 
-    The resulting array therefore has a value ``fn(x, y, z)`` at
-    coordinate ``(x, y, z)``.
+    The function is called once with one coordinate array for each dimension
+    of `shape` instead of once per coordinate.
+
+    For functions that operate elementwise on array arguments, the resulting
+    array has a value ``fn(x, y, z)`` at coordinate ``(x, y, z)``.
 
     Parameters
     ----------
     function : callable
-        The function is called with N parameters, where N is the rank of
-        `shape`.  Each parameter represents the coordinates of the array
-        varying along a specific axis.  For example, if `shape`
-        were ``(2, 2)``, then the parameters would be
+        The function is called once with N coordinate arrays as parameters,
+        where N is the length of `shape`. Each array represents the
+        coordinates along a specific axis.  For example,
+        if `shape` were ``(2, 2)``, then the parameters would be
         ``array([[0, 0], [1, 1]])`` and ``array([[0, 1], [0, 1]])``
     shape : (N,) tuple of ints
-        Shape of the output array, which also determines the shape of
-        the coordinate arrays passed to `function`.
+        Shape of the coordinate arrays passed to `function`. The shape of the output
+        is determined by the value returned by `function` and may be different from
+        `shape`
     dtype : data-type, optional
         Data-type of the coordinate arrays passed to `function`.
         By default, `dtype` is float.
     ${ARRAY_FUNCTION_LIKE}
-
-        .. versionadded:: 1.20.0
 
     Returns
     -------
@@ -1866,6 +1959,12 @@ def fromfunction(function, shape, *, dtype=float, like=None, **kwargs):
     Notes
     -----
     Keywords other than `dtype` and `like` are passed to `function`.
+
+    .. warning::
+        `shape` determines the shape of the coordinate arrays passed to
+        `function`. It does not enforce that the function returns a result
+        with that shape. If `function` returns a scalar, the result is a scalar
+        rather than an array with the given `shape`.
 
     Examples
     --------
@@ -2152,11 +2251,13 @@ def base_repr(number, base=2, padding=0):
     while num:
         res.append(digits[num % base])
         num //= base
+    if not res:
+        res.append('0')
     if padding:
         res.append('0' * padding)
     if number < 0:
         res.append('-')
-    return ''.join(reversed(res or '0'))
+    return ''.join(reversed(res))
 
 
 # These are all essentially abbreviations
@@ -2190,8 +2291,6 @@ def identity(n, dtype=None, *, like=None):
     dtype : data-type, optional
         Data-type of the output.  Defaults to ``float``.
     ${ARRAY_FUNCTION_LIKE}
-
-        .. versionadded:: 1.20.0
 
     Returns
     -------
@@ -2631,6 +2730,9 @@ def astype(x, dtype, /, *, copy=True, device=None):
         array must always be returned. If ``False`` and the specified dtype
         matches the data type of the input array, the input array must be
         returned; otherwise, a newly allocated array must be returned.
+        For immutable scalars, if the specified data type matches the data
+        type of the input, the input scalar is returned regardless of the value
+        of ``copy``.
         Defaults to ``True``.
     device : str, optional
         The device on which to place the returned array. Default: None.

@@ -7,18 +7,18 @@ import warnings
 from decimal import Decimal
 
 import pytest
-from hypothesis import given, strategies as st
-from hypothesis.extra import numpy as hynp
 
 import numpy as np
 from numpy import ma
 from numpy._core import sctypes
-from numpy._core._rational_tests import rational
+from numpy._core._rational_tests import rational, rational2
 from numpy._core.numerictypes import obj2sctype
 from numpy.exceptions import AxisError
 from numpy.random import rand, randint, randn
 from numpy.testing import (
     HAS_REFCOUNT,
+    IS_64BIT,
+    IS_PYPY,
     IS_WASM,
     assert_,
     assert_almost_equal,
@@ -29,6 +29,8 @@ from numpy.testing import (
     assert_raises,
     assert_raises_regex,
 )
+from numpy.testing._private.hypothesis_helpers import HAS_HYPOTHESIS, given, hynp, st
+from numpy.testing._private.utils import longdouble_fpe_mark, requires_memory
 
 
 class TestResize:
@@ -153,6 +155,17 @@ class TestNonarrayArgs:
     def test_ptp(self):
         a = [3, 4, 5, 10, -3, -5, 6.0]
         assert_equal(np.ptp(a, axis=0), 15.0)
+
+    @pytest.mark.parametrize("axis, out_index", [
+        (0, (0,)), (0, (1,)), (1, (slice(None), 0)), (1, (slice(None), 1)),
+    ])
+    def test_ptp_out_overlaps_input(self, axis, out_index):
+        a = np.array([[1., 2.], [5., 10.]])
+        expected = np.ptp(a, axis=axis)
+        out = a[out_index]
+        res = np.ptp(a, axis=axis, out=out)
+        assert res is out
+        assert_equal(res, expected)
 
     def test_prod(self):
         arr = [[1, 2, 3, 4],
@@ -345,6 +358,12 @@ class TestNonarrayArgs:
             out = np.take(x, ind)
             assert_equal(out, tgt)
             assert_equal(out.dtype, tgt.dtype)
+
+    def test_top_k(self):
+        a = [[1, 2], [2, 1]]
+        y = ([[2], [2]], [[1], [0]])
+        out = np.top_k(a, 1)
+        assert_equal(out, y)
 
     def test_trace(self):
         c = [[1, 2], [3, 4], [5, 6]]
@@ -979,13 +998,14 @@ class TestFloatExceptions:
 
     # Test for all real and complex float types
     @pytest.mark.skipif(IS_WASM, reason="no wasm fp exception support")
-    @pytest.mark.parametrize("typecode", np.typecodes["AllFloat"])
+    @pytest.mark.parametrize(
+        "typecode",
+        [
+            pytest.param(code, marks=[longdouble_fpe_mark] if code in "gG" else [])
+            for code in np.typecodes["AllFloat"]
+        ],
+    )
     def test_floating_exceptions(self, typecode):
-        if 'bsd' in sys.platform and typecode in 'gG':
-            pytest.skip(reason="Fallback impl for (c)longdouble may not raise "
-                               "FPE errors as expected on BSD OSes, "
-                               "see gh-24876, gh-23379")
-
         # Test basic arithmetic function errors
         with np.errstate(all='raise'):
             ftype = obj2sctype(typecode)
@@ -1298,7 +1318,8 @@ class TestTypes:
 
     @pytest.mark.parametrize("dtype",
             list(np.typecodes["All"]) +
-            ["i,i", "10i", "S3", "S100", "U3", "U100", rational])
+            ["i,i", "10i", "S3", "S100", "U3", "U100",
+             rational, rational2])
     def test_promote_identical_types_metadata(self, dtype):
         # The same type passed in twice to promote types always
         # preserves metadata
@@ -1326,11 +1347,14 @@ class TestTypes:
 
     @pytest.mark.slow
     @pytest.mark.filterwarnings('ignore:Promotion of numbers:FutureWarning')
-    @pytest.mark.parametrize(["dtype1", "dtype2"],
-            itertools.product(
-                list(np.typecodes["All"]) +
-                ["i,i", "S3", "S100", "U3", "U100", rational],
-                repeat=2))
+    @pytest.mark.parametrize(
+        "dtype1",
+        [*np.typecodes["All"], "i,i", "S3", "S100", "U3", "U100", rational, rational2],
+    )
+    @pytest.mark.parametrize(
+        "dtype2",
+        [*np.typecodes["All"], "i,i", "S3", "S100", "U3", "U100", rational, rational2],
+    )
     def test_promote_types_metadata(self, dtype1, dtype2):
         """Metadata handling in promotion does not appear formalized
         right now in NumPy. This test should thus be considered to
@@ -1506,7 +1530,7 @@ class TestTypes:
             np.can_cast(4j, "complex128", casting="unsafe")
 
     @pytest.mark.parametrize("dtype",
-            list("?bhilqBHILQefdgFDG") + [rational])
+            list("?bhilqBHILQefdgFDG") + [rational, rational2])
     def test_can_cast_scalars(self, dtype):
         # Basic test to ensure that scalars are supported in can-cast
         # (does not check behavior exhaustively).
@@ -1630,7 +1654,51 @@ class TestFromiter:
             np.fromiter(iterable, dtype=np.dtype((int, 2)))
 
 
+class TestWrapFunc:
+    # Functions like np.take, np.nonzero and np.argsort dispatch through
+    # the C helpers _wrapfunc/_wrapit (see gh-32165).
+
+    def test_typeerror_fallback_exception_chain(self):
+        # If the object's own method raises TypeError, _wrapfunc retries
+        # via array conversion.  A failure in the fallback must chain the
+        # original TypeError as __context__ while preserving any nested
+        # context raised inside the fallback, exactly as when _wrapit was
+        # called from within an `except TypeError:` clause in Python.
+        class FailingDuckArray:
+            def nonzero(self):
+                raise TypeError("direct method failed")
+
+            def __array__(self, dtype=None, copy=None):
+                try:
+                    raise KeyError("inner conversion error")
+                except KeyError:
+                    raise ValueError("fallback conversion failed")
+
+        with pytest.raises(ValueError,
+                           match="fallback conversion failed") as exc_info:
+            np.nonzero(FailingDuckArray())
+
+        chain = []
+        err = exc_info.value
+        while err is not None:
+            chain.append(type(err))
+            err = err.__context__
+        assert chain == [ValueError, KeyError, TypeError]
+
+
 class TestNonzero:
+    @pytest.mark.skipif(not IS_64BIT, reason="test requires 64-bit system")
+    @requires_memory(free_bytes=2.2e9)
+    @pytest.mark.parametrize("dtype", [
+        [("x", "u1", 2**31 + 2)],
+         "V2147483650",
+        ])
+    def test_nonzero_large_dtype(self, dtype):
+        # gh-32809
+        a = np.zeros(1, dtype)
+        a.view(np.uint8)[-1] = 1
+        assert np.count_nonzero(a) == 1
+
     def test_nonzero_trivial(self):
         assert_equal(np.count_nonzero(np.array([])), 0)
         assert_equal(np.count_nonzero(np.array([], dtype='?')), 0)
@@ -1835,6 +1903,17 @@ class TestNonzero:
                              expected, err_msg=err_msg)
                 assert_equal(np.count_nonzero(m),
                              expected, err_msg=err_msg)
+
+    @pytest.mark.parametrize("dtype", ["S5", "U5", "T"])
+    def test_count_nonzero_character_axis(self, dtype):
+        a = np.array([
+            ["", "0", " "],
+            ["1", "", "False"],
+        ], dtype=dtype)
+
+        assert_array_equal(np.count_nonzero(a, axis=1), [2, 2])
+        assert_array_equal(np.count_nonzero(a, axis=0), [1, 1, 2])
+        assert np.count_nonzero(a) == 4
 
     def test_count_nonzero_axis_consistent(self):
         # Check that the axis behaviour for valid axes in
@@ -2066,6 +2145,12 @@ class TestBaseRepr:
     def test_base3(self):
         assert_equal(np.base_repr(3**5, 3), '100000')
 
+    def test_zero(self):
+        assert_equal(np.base_repr(0), '0')
+        assert_equal(np.base_repr(0, 10, 4), '00000')
+        assert_equal(np.base_repr(0, 2, 1), '00')
+        assert_equal(np.base_repr(np.int64(0), padding=3), '0000')
+
     def test_positive(self):
         assert_equal(np.base_repr(12, 10), '12')
         assert_equal(np.base_repr(12, 10, 4), '000012')
@@ -2216,7 +2301,7 @@ def _test_array_equal_parametrizations():
 
 class TestArrayComparisons:
     @pytest.mark.parametrize(
-        "bx,by,equal_nan,expected", _test_array_equal_parametrizations()
+        "bx,by,equal_nan,expected", list(_test_array_equal_parametrizations())
     )
     def test_array_equal_equal_nan(self, bx, by, equal_nan, expected):
         """
@@ -2859,6 +2944,7 @@ class TestClip:
         actual = np.clip(arr, amin, amax)
         assert_equal(actual, expected)
 
+    @pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis is not installed")
     @given(
         data=st.data(),
         arr=hynp.arrays(
@@ -3596,6 +3682,26 @@ class TestLikeFuncs:
             assert result.strides == (4, 1)
 
 
+def _lags_window_from_full(full, zero_index, lags):
+    """Reference for ``lags=``: slice of the 'full' output, zero-padded."""
+    out = []
+    for lag in range(-lags, lags + 1):
+        i = zero_index + lag
+        out.append(full[i] if 0 <= i < len(full) else 0)
+    return np.array(out, dtype=full.dtype)
+
+
+_LAGS_DTYPES = [np.bool, np.int8, np.uint8, np.int64, np.float32,
+                np.float64, np.complex128, object]
+
+
+def _lags_test_data(n, dtype, seed):
+    x = (np.arange(n) * 3 + seed) % 7 - 2
+    if dtype is np.complex128:
+        x = x + 1j * ((np.arange(n) + seed) % 3)
+    return np.array(list(x), dtype=dtype)
+
+
 class TestCorrelate:
     def _setup(self, dt):
         self.x = np.array([1, 2, 3, 4, 5], dtype=dt)
@@ -3613,6 +3719,7 @@ class TestCorrelate:
         self._setup(float)
         z = np.correlate(self.x, self.y, 'full')
         assert_array_almost_equal(z, self.z1)
+        assert len(z) == 7
         z = np.correlate(self.x, self.y[:-1], 'full')
         assert_array_almost_equal(z, self.z1_4)
         z = np.correlate(self.y, self.x, 'full')
@@ -3623,6 +3730,111 @@ class TestCorrelate:
         assert_array_almost_equal(z, self.z2r)
         z = np.correlate(self.xs, self.y, 'full')
         assert_array_almost_equal(z, self.zs)
+        # Test 'valid' mode - middle part where there's full overlap
+        z = np.correlate(self.x, self.y, 'valid')
+        assert_array_almost_equal(z, self.z1[2:5])  # [-14., -20., -26.]
+        assert len(z) == 3
+        # Test 'same' mode - same length as first input
+        z = np.correlate(self.x, self.y, 'same')
+        assert_array_almost_equal(z, self.z1[1:6])  # [-8., -14., -20., -26., -14.]
+        assert len(z) == 5
+
+    def test_lags_int(self):
+        self._setup(float)
+        # lags=1 gives the symmetric inclusive window [-1, 0, 1]
+        z = np.correlate(self.x, self.y, lags=1)
+        assert_array_almost_equal(z, self.z1[1:4])  # [-8., -14., -20.]
+        assert len(z) == 3
+
+    def test_lags_with_explicit_mode_rejected(self):
+        self._setup(float)
+        with pytest.raises(ValueError, match="cannot be used with an explicit mode"):
+            np.correlate(self.x, self.y, mode='full', lags=1)
+
+    def test_lags_negative_int_rejected(self):
+        self._setup(float)
+        with pytest.raises(ValueError, match="non-negative"):
+            np.correlate(self.x, self.y, lags=-1)
+
+    @pytest.mark.parametrize("dtype", _LAGS_DTYPES)
+    @pytest.mark.parametrize("n1", [1, 2, 5])
+    @pytest.mark.parametrize("n2", [1, 3, 6])
+    @pytest.mark.parametrize("lags", [0, 1, 2, 7])
+    def test_lags_matches_full(self, dtype, n1, n2, lags):
+        # lags=n must equal the [-n, n] window of 'full' (lag 0 is at index
+        # len(v) - 1), with zeros where the inputs do not overlap -- also
+        # for object arrays, which cannot be zero-filled with memset.
+        a = _lags_test_data(n1, dtype, 1)
+        v = _lags_test_data(n2, dtype, 2)
+        full = np.correlate(a, v, mode='full')
+        expected = _lags_window_from_full(full, n2 - 1, lags)
+        result = np.correlate(a, v, lags=lags)
+        assert result.dtype == expected.dtype
+        assert_array_equal(result, expected)
+
+    @pytest.mark.parametrize("lags", [np.iinfo(np.intp).max,
+                                      np.iinfo(np.intp).max // 2 + 1,
+                                      2**70])
+    def test_lags_too_large(self, lags):
+        with pytest.raises(ValueError, match="too large"):
+            np.correlate([1, 2], [3], lags=lags)
+
+    @pytest.mark.parametrize("lags", [range(-1, 2), slice(-1, 2), 1.0,
+                                      np.float64(1), True, np.True_,
+                                      np.array([1])])
+    def test_lags_non_int_rejected(self, lags):
+        self._setup(float)
+        with pytest.raises(TypeError, match="lags must be an integer"):
+            np.correlate(self.x, self.y, lags=lags)
+
+    @pytest.mark.parametrize("lags", [np.int64(1), np.uint8(1), np.array(1)])
+    def test_lags_numpy_integer(self, lags):
+        self._setup(float)
+        assert_array_equal(np.correlate(self.x, self.y, lags=lags),
+                           np.correlate(self.x, self.y, lags=1))
+
+    @pytest.mark.parametrize("func", [np.correlate, np.convolve])
+    def test_lags_empty_input_rejected(self, func):
+        with pytest.raises(ValueError, match="cannot be empty"):
+            func([], [1, 2], lags=1)
+        with pytest.raises(ValueError, match="cannot be empty"):
+            func([1, 2], [], lags=1)
+
+    @pytest.mark.parametrize("n1", range(1, 6))
+    @pytest.mark.parametrize("n2", range(1, 6))
+    @pytest.mark.parametrize("lags", [0, 2, 7])
+    def test_lags_plain_python_reference(self, n1, n2, lags):
+        # Independent of the C core that 'full' mode also uses:
+        # c_k = sum_n a[n+k] * conj(v[n]) for correlate, and convolve(a, v)
+        # is the correlation of the longer input with the reversed shorter
+        # one, without conjugation.
+        a = _lags_test_data(n1, np.complex128, 1)
+        v = _lags_test_data(n2, np.complex128, 2)
+
+        def ref(x, y):
+            return [sum(x[n + k] * y[n] for n in range(len(y))
+                        if 0 <= n + k < len(x))
+                    for k in range(-lags, lags + 1)]
+
+        # Small integer-valued data, so the comparison can be exact.
+        assert_array_equal(np.correlate(a, v, lags=lags), ref(a, v.conj()))
+        long_, short = (a, v) if n1 >= n2 else (v, a)
+        assert_array_equal(np.convolve(a, v, lags=lags),
+                           ref(long_, short[::-1]))
+
+    # --- Default mode resolution ---
+
+    def test_default_mode_resolution(self):
+        self._setup(float)
+        # No mode, no lags -> 'valid'
+        assert_array_equal(np.correlate(self.x, self.y),
+                           np.correlate(self.x, self.y, mode='valid'))
+        # mode=None identical to omitting mode
+        assert_array_equal(np.correlate(self.x, self.y, mode=None),
+                           np.correlate(self.x, self.y, mode='valid'))
+        # lags with mode=None -> lags path
+        assert_array_almost_equal(np.correlate(self.x, self.y, lags=1),
+                                  self.z1[1:4])
 
     def test_object(self):
         self._setup(Decimal)
@@ -3661,10 +3873,8 @@ class TestCorrelate:
         # integer mode
         with assert_raises(ValueError):
             np.correlate(d, k, mode=-1)
-        # assert_array_equal(np.correlate(d, k, mode=), default_mode)
-        # illegal arguments
-        with assert_raises(TypeError):
-            np.correlate(d, k, mode=None)
+        # None is equivalent to omitting mode (uses the default)
+        assert_array_equal(np.correlate(d, k, mode=None), default_mode)
 
 
 class TestConvolve:
@@ -3690,9 +3900,8 @@ class TestConvolve:
         with assert_raises(ValueError):
             np.convolve(d, k, mode=-1)
         assert_array_equal(np.convolve(d, k, mode=2), default_mode)
-        # illegal arguments
-        with assert_raises(TypeError):
-            np.convolve(d, k, mode=None)
+        # None is equivalent to omitting mode (uses the default)
+        assert_array_equal(np.convolve(d, k, mode=None), default_mode)
 
     def test_convolve_empty_input_error_message(self):
         """
@@ -3704,6 +3913,65 @@ class TestConvolve:
 
         with pytest.raises(ValueError, match="v cannot be empty"):
             np.convolve(np.array([1, 2]), np.array([]))
+
+    # --- Convolve lags tests (mirror correlate API) ---
+
+    def test_convolve_lags_int(self):
+        a = np.array([1, 2, 3], dtype=float)
+        v = np.array([0, 1, 0.5], dtype=float)
+        z = np.convolve(a, v, lags=1)
+        assert_array_almost_equal(z, [1.0, 2.5, 4.0])
+
+    def test_convolve_default_mode_resolution(self):
+        a = [1, 2, 3]
+        v = [0, 1, 0.5]
+        # No mode, no lags -> 'full'
+        assert_array_equal(np.convolve(a, v), np.convolve(a, v, mode='full'))
+        # mode=None identical to omitting mode
+        assert_array_equal(np.convolve(a, v, mode=None),
+                           np.convolve(a, v, mode='full'))
+        # lags with mode=None -> lags path
+        assert_array_almost_equal(np.convolve(a, v, lags=1),
+                                  np.convolve(a, v, mode='full')[1:4])
+
+    def test_convolve_lags_with_explicit_mode_rejected(self):
+        with pytest.raises(ValueError, match="cannot be used with an explicit mode"):
+            np.convolve([1, 2, 3], [4, 5, 6], mode='full', lags=1)
+
+    @pytest.mark.parametrize("dtype", _LAGS_DTYPES)
+    @pytest.mark.parametrize("n1", [1, 2, 5])
+    @pytest.mark.parametrize("n2", [1, 3, 6])
+    @pytest.mark.parametrize("lags", [0, 1, 2, 7])
+    def test_convolve_lags_matches_full(self, dtype, n1, n2, lags):
+        # convolve swaps so the longer input comes first; lag 0 of its
+        # 'full' output is at index min(n1, n2) - 1.
+        a = _lags_test_data(n1, dtype, 1)
+        v = _lags_test_data(n2, dtype, 2)
+        full = np.convolve(a, v, mode='full')
+        expected = _lags_window_from_full(full, min(n1, n2) - 1, lags)
+        result = np.convolve(a, v, lags=lags)
+        assert result.dtype == expected.dtype
+        assert_array_equal(result, expected)
+
+    def test_convolve_lags_non_int_rejected(self):
+        with pytest.raises(TypeError, match="lags must be an integer"):
+            np.convolve([1, 2, 3], [4, 5, 6], lags=range(-1, 2))
+
+    def test_complex_no_conjugation(self):
+        # Regression test: convolve must NOT conjugate either input.
+        # correlate(a, v) conjugates v; convolve(a, v) must not.
+        # For real inputs conjugation is a no-op, so only complex exposes
+        # the bug.  Expected values computed as scalar polynomial product:
+        #   (1+1j)*x^1 + 2*x^0  times  3*x^1 + (4+1j)*x^0
+        a = np.array([1 + 1j, 2])
+        v = np.array([3, 4 + 1j])
+        expected = np.array([3 + 3j, 9 + 5j, 8 + 2j])
+        assert_array_equal(np.convolve(a, v), expected)
+        # Same check via the lags path (lags=1 covers lags [-1, 0, 1],
+        # which is the full output for two length-2 inputs)
+        result = np.convolve(a, v, lags=1)
+        assert_array_equal(result, expected)
+
 
 class TestArgwhere:
 
@@ -4004,7 +4272,7 @@ class TestCross:
     def test_zero_dimension(self, a, b):
         with pytest.raises(ValueError) as exc:
             np.cross(a, b)
-        assert "At least one array has zero dimension" in str(exc.value)
+        assert "Input arrays must be at least 1-dimensional" in str(exc.value)
 
 
 def test_outer_out_param():
@@ -4104,6 +4372,13 @@ class TestRequire:
         a = self.generate_all_false('f8')
         assert_raises(KeyError, np.require, a, None, 'Q')
 
+    @pytest.mark.parametrize("flag", flag_names)
+    def test_string_requirement(self, flag):
+        # gh-33469
+        a = self.generate_all_false('f8')
+        b = np.require(a, None, flag)
+        assert_(b.flags[flag])
+
     def test_non_array_input(self):
         a = np.require([1, 2, 3, 4], 'i4', ['C', 'A', 'O'])
         assert_(a.flags['O'])
@@ -4190,6 +4465,7 @@ class TestBroadcast:
             np.broadcast([[1, 2, 3]], [[4], [5]], [6, 7])
 
     @pytest.mark.skipif(sys.flags.optimize == 2, reason="Python running -OO")
+    @pytest.mark.xfail(IS_PYPY, reason="PyPy does not modify tp_doc")
     def test_signatures(self):
         sig_new = inspect.signature(np.broadcast)
         assert len(sig_new.parameters) == 1
